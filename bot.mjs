@@ -8,7 +8,6 @@ import pino from "pino";
 import http from "http";
 import fs from "fs";
 
-// ===== RESET AUTH - Pour effacer le auth cassé =====
 if (process.env.RESET_AUTH === "true") {
   try {
     fs.rmSync("auth", { recursive: true, force: true });
@@ -16,7 +15,6 @@ if (process.env.RESET_AUTH === "true") {
   } catch {}
 }
 
-// Ne pas mourir quand Railway envoie SIGTERM
 process.on("SIGTERM", () => console.log("SIGTERM reçu, je reste en ligne..."));
 process.on("SIGINT", () => console.log("SIGINT reçu, je reste en ligne..."));
 
@@ -29,6 +27,12 @@ if (!AITHER_URL || !BOT_SECRET || !PHONE) {
   console.error("AITHER_URL, BOT_SECRET ou PHONE manquant dans .env");
   process.exit(1);
 }
+
+// ===== ANTI-DOUBLON : On ne demande le code qu'UNE SEULE fois =====
+let pairingAlreadyAsked = false;
+let pairingCodeTime = 0;
+let isStarting = false;
+let currentSock = null;
 
 const histories = new Map();
 
@@ -52,11 +56,8 @@ function getTodayKey() {
 function addStat(source, isSuspect, text) {
   const today = getTodayKey();
   if (!STATS.days[today]) STATS.days[today] = { wa: 0, app: 0, total: 0 };
-  if (source === 'whatsapp') {
-    STATS.days[today].wa++;
-  } else {
-    STATS.days[today].app++;
-  }
+  if (source === 'whatsapp') STATS.days[today].wa++;
+  else STATS.days[today].app++;
   STATS.days[today].total++;
   STATS.totalMessages++;
   STATS.lastUpdate = new Date().toISOString();
@@ -116,37 +117,50 @@ async function askAither(jid, text) {
   const reply = data?.reply?.trim();
   if (!reply) throw new Error("Réponse vide");
   histories.set(jid, [...recent, { role: "assistant", content: reply }]);
-  return { reply, suspect: !!data?.suspect, statsFromVercel: data?.stats };
+  return { reply, suspect: !!data?.suspect };
 }
 
 async function start() {
+  if (isStarting) {
+    console.log("Déjà en train de démarrer, j'attends...");
+    return;
+  }
+  isStarting = true;
+
   const { state, saveCreds } = await useMultiFileAuthState("auth");
   let version;
   try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
+
   const sock = makeWASocket({
     auth: state,
     ...(version ? { version } : {}),
     logger: pino({ level: "silent" }),
     browser: Browsers.ubuntu("Chrome")
   });
+  currentSock = sock;
+  isStarting = false;
+
   sock.ev.on("creds.update", saveCreds);
-  let pairingAsked = false;
 
   async function askPairingCode() {
-    if (pairingAsked) return;
+    // Si on a déjà demandé il y a moins de 30 secondes, on ne redemande PAS
+    if (pairingAlreadyAsked && Date.now() - pairingCodeTime < 30000) {
+      return;
+    }
     if (sock.authState.creds.registered) return;
-    pairingAsked = true;
+    pairingAlreadyAsked = true;
+    pairingCodeTime = Date.now();
     try {
       const code = await sock.requestPairingCode(PHONE);
       console.log("CODE DE JUMELAGE :", code);
-      console.log("Tape ce code dans WhatsApp > Appareils liés > Lier avec numéro");
+      console.log("⚠️ Ce code reste valable 30 secondes, tape-le vite dans WhatsApp !");
     } catch (e) {
       console.error("Impossible d'obtenir le code :", e.message);
-      pairingAsked = false;
+      // On autorise un nouvel essai après 30 sec, pas avant
+      pairingCodeTime = Date.now() - 20000;
     }
   }
 
-  // Si pas enregistré après 3 secondes, on demande le code même sans QR
   setTimeout(askPairingCode, 3000);
 
   sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
@@ -155,21 +169,27 @@ async function start() {
     if (connection === "open") {
       console.log("✅ Connecté à WhatsApp");
       STATS.whatsappStatus = "online";
+      // On a réussi, on remet le drapeau à zéro pour la prochaine fois si besoin
+      pairingAlreadyAsked = false;
     }
 
     if (connection === "close") {
       STATS.whatsappStatus = "offline";
       const status = lastDisconnect?.error?.output?.statusCode;
-      console.log("Connexion fermée, code:", status, "raison:", lastDisconnect?.error?.message);
+      console.log("Connexion fermée, code:", status);
 
       if (status === DisconnectReason.loggedOut) {
         console.log("Déconnecté par WhatsApp. J'efface auth et je redemande un code...");
         try { fs.rmSync("auth", { recursive: true, force: true }); } catch {}
-        setTimeout(start, 3000);
+        pairingAlreadyAsked = false;
+        setTimeout(start, 5000);
         return;
       }
-      console.log("Connexion fermée, reconnexion...");
-      setTimeout(start, 3000);
+      // Si on est déjà en train de demander un code, on ne relance pas un 2e bot
+      // On attend juste 5 sec
+      setTimeout(() => {
+        if (STATS.whatsappStatus === "offline") start();
+      }, 5000);
     }
   });
 
