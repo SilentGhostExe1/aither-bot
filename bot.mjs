@@ -25,9 +25,11 @@ if (!AITHER_URL || !BOT_SECRET || !PHONE) {
   process.exit(1);
 }
 
-// ===== ON NE DEMANDE LE CODE QU'UNE SEULE FOIS, JAMAIS PLUS =====
+console.log("PHONE utilisé:", PHONE);
+
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
+let NB_TENTATIVES = 0;
 
 const histories = new Map();
 let STATS = { whatsappToday: 0, appToday: 0, totalMessages: 0, suspects: 0, lastSuspect: null, lastSuspectText: null, days: {}, lastUpdate: null, whatsappStatus: "offline", lastMessageAt: null };
@@ -73,28 +75,35 @@ async function start() {
   sock.ev.on("creds.update", saveCreds);
 
   async function askPairingCode() {
-    // SI ON A DÉJÀ DEMANDÉ, ON NE REDEMANDE JAMAIS
     if (CODE_DEJA_DEMANDE) {
-      console.log("Code déjà demandé, j'attends que tu le tapes :", CODE_ACTUEL);
+      console.log("Code déjà demandé, j'attends :", CODE_ACTUEL);
       return;
     }
     if (sock.authState.creds.registered) return;
-    CODE_DEJA_DEMANDE = true;
+    if (NB_TENTATIVES >= 3) {
+      console.log("Trop de tentatives, j'arrête. Vérifie ton PHONE.");
+      return;
+    }
+    NB_TENTATIVES++;
+    console.log(`Tentative ${NB_TENTATIVES}/3 - J'attends 12s que WhatsApp soit prêt...`);
+    await new Promise(r => setTimeout(r, 12000));
+    if (sock.authState.creds.registered) return;
     try {
       const code = await sock.requestPairingCode(PHONE);
+      CODE_DEJA_DEMANDE = true;
       CODE_ACTUEL = code;
       console.log("========================================");
       console.log("CODE DE JUMELAGE :", code);
-      console.log("NE FERME PAS CETTE PAGE, TAPE CE CODE");
+      console.log("TAPE CE CODE VITE DANS WHATSAPP");
       console.log("========================================");
     } catch (e) {
       console.error("Erreur code :", e.message);
-      CODE_DEJA_DEMANDE = false;
+      console.log("Je réessaie dans 25s, ne touche à rien...");
+      setTimeout(askPairingCode, 25000);
     }
   }
 
-  // On demande UNE FOIS après 3 secondes, et jamais plus
-  setTimeout(askPairingCode, 3000);
+  askPairingCode();
 
   sock.ev.on("connection.update", async ({ connection, lastDisconnect }) => {
     if (connection === "open") {
@@ -110,13 +119,12 @@ async function start() {
         try { fs.rmSync("auth", { recursive: true, force: true }); } catch {}
         CODE_DEJA_DEMANDE = false;
         CODE_ACTUEL = null;
+        NB_TENTATIVES = 0;
         setTimeout(start, 5000);
         return;
       }
-      // Si on n'est PAS encore connecté, on NE relance PAS un nouveau bot
-      // On garde le même socket, le même code
       if (!sock.authState.creds.registered) {
-        console.log("Pas encore lié, je garde le même code :", CODE_ACTUEL, "- ne redemande pas");
+        console.log("Pas encore lié, je garde le même code :", CODE_ACTUEL);
         return;
       }
       console.log("Reconnexion dans 5s...");
