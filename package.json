@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "bot.mjs",
+  "scripts": {
+    "start": "node bot.mjs"
+  },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.0",
     "pino": "^3.0.0"
