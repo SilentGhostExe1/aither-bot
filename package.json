@@ -1,0 +1,10 @@
+{
+  "name": "aither-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.0",
+    "pino": "^3.0.0"
+  }
+}
