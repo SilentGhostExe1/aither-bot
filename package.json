@@ -7,8 +7,11 @@
   "scripts": {
     "start": "node bot.mjs"
   },
+  "engines": {
+    "node": "20.x"
+  },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.0",
-    "pino": "^3.0.0"
+    "@whiskeysockets/baileys": "^6.7.18",
+    "pino": "^9.3.0"
   }
 }
