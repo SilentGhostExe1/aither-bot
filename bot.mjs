@@ -48,6 +48,7 @@ console.log("STATS_FILE:", FINAL_STATS_FILE);
 
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
+let RETRY_COUNT = 0;
 
 const histories = new Map();
 
@@ -265,6 +266,7 @@ async function start() {
 
     if (connection === "open") {
       console.log("✅ Connecté à WhatsApp");
+      RETRY_COUNT = 0;
       STATS.whatsappStatus = "online";
       saveStats();
     }
@@ -282,9 +284,16 @@ async function start() {
         return;
       }
       if (!sock.authState.creds.registered) {
-        console.log("Pas encore lié, je garde le même code :", CODE_ACTUEL);
+        // Pas encore lié : on réessaie lentement (10, 20, 30... jusqu'à 60 min)
+        // pour ne pas être bloqué par WhatsApp.
+        RETRY_COUNT++;
+        const delayMin = Math.min(10 * RETRY_COUNT, 60);
+        console.log("Pas encore lié. Nouvelle tentative dans " + delayMin + " min.");
+        CODE_DEJA_DEMANDE = false;
+        setTimeout(start, delayMin * 60 * 1000);
         return;
       }
+      RETRY_COUNT = 0;
       console.log("Reconnexion dans 5s...");
       setTimeout(start, 5000);
     }
