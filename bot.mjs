@@ -7,10 +7,27 @@ import makeWASocket, {
 import pino from "pino";
 import http from "http";
 import fs from "fs";
+import path from "path";
+
+// ===== PERSISTANCE RAILWAY VOLUME =====
+const DATA_DIR = process.env.DATA_DIR || "/data";
+const AUTH_DIR = path.join(DATA_DIR, "auth");
+const STATS_FILE = path.join(DATA_DIR, "stats.json");
+
+// Si /data n'existe pas (en local), on utilise le dossier local
+let USE_DATA_DIR = DATA_DIR;
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+} catch {
+  USE_DATA_DIR = ".";
+  console.log("⚠️ /data non dispo, utilisation dossier local");
+}
+const FINAL_AUTH_DIR = USE_DATA_DIR === "." ? "auth" : AUTH_DIR;
+const FINAL_STATS_FILE = USE_DATA_DIR === "." ? "stats.json" : STATS_FILE;
 
 if (process.env.RESET_AUTH === "true") {
   try {
-    fs.rmSync("auth", { recursive: true, force: true });
+    fs.rmSync(FINAL_AUTH_DIR, { recursive: true, force: true });
     console.log("🗑️ auth effacé");
   } catch {}
 }
@@ -26,12 +43,43 @@ if (!AITHER_URL || !BOT_SECRET || !PHONE) {
 }
 
 console.log("PHONE utilisé:", PHONE);
+console.log("AUTH_DIR:", FINAL_AUTH_DIR);
+console.log("STATS_FILE:", FINAL_STATS_FILE);
 
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
 
 const histories = new Map();
+
+// ===== STATS PERSISTANTES =====
 let STATS = { whatsappToday: 0, appToday: 0, totalMessages: 0, suspects: 0, lastSuspect: null, lastSuspectText: null, days: {}, lastUpdate: null, whatsappStatus: "offline", lastMessageAt: null };
+
+function saveStats() {
+  try {
+    fs.mkdirSync(path.dirname(FINAL_STATS_FILE), { recursive: true });
+    fs.writeFileSync(FINAL_STATS_FILE, JSON.stringify(STATS));
+  } catch (e) { console.error("Erreur save stats:", e.message); }
+}
+
+function loadStats() {
+  try {
+    if (fs.existsSync(FINAL_STATS_FILE)) {
+      const loaded = JSON.parse(fs.readFileSync(FINAL_STATS_FILE, "utf8"));
+      STATS = { ...STATS, ...loaded };
+      console.log("📊 Stats restaurées depuis", FINAL_STATS_FILE, "total:", STATS.totalMessages);
+      // Recalcule aujourd'hui
+      const today = getTodayKey();
+      if (STATS.days[today]) {
+        STATS.whatsappToday = STATS.days[today].wa || 0;
+        STATS.appToday = STATS.days[today].app || 0;
+      } else {
+        STATS.whatsappToday = 0;
+        STATS.appToday = 0;
+      }
+    }
+  } catch (e) { console.error("Erreur load stats:", e.message); }
+}
+loadStats();
 
 function getTodayKey() { return new Date().toISOString().split('T')[0]; }
 function addStat(source, isSuspect, text) {
@@ -42,6 +90,7 @@ function addStat(source, isSuspect, text) {
   STATS.lastUpdate = new Date().toISOString(); STATS.lastMessageAt = new Date().toISOString();
   if (isSuspect) { STATS.suspects++; STATS.lastSuspect = new Date().toISOString(); STATS.lastSuspectText = text ? text.slice(0, 120) : null; }
   STATS.whatsappToday = STATS.days[today].wa; STATS.appToday = STATS.days[today].app;
+  saveStats(); // <-- SAUVEGARDE À CHAQUE MESSAGE
 }
 
 const server = http.createServer((req, res) => {
@@ -55,7 +104,6 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
-  // ===== NOUVEAU : REÇOIT LES MESSAGES DE L'APP =====
   if (req.method === "POST" && (req.url === "/api/app-message" || req.url === "/app-message")) {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -74,7 +122,6 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // ===== NOUVEAU : REÇOIT LES MESSAGES WHATSAPP (pour plus tard) =====
   if (req.method === "POST" && req.url === "/api/whatsapp-message") {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -85,7 +132,7 @@ const server = http.createServer((req, res) => {
         addStat('whatsapp', false, parsed.text || "");
         return res.end(JSON.stringify({ success: true }));
       } catch (e) {
-        return res.end(JSON.stringify({ success: false }));
+        return res.end(JSON.stringify({ success: false, error: e.message }));
       }
     });
     return;
@@ -114,12 +161,11 @@ async function askAither(jid, text) {
 }
 
 async function start() {
-  const { state, saveCreds } = await useMultiFileAuthState("auth");
+  const { state, saveCreds } = await useMultiFileAuthState(FINAL_AUTH_DIR);
   let version; try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
   const sock = makeWASocket({ auth: state, ...(version ? { version } : {}), logger: pino({ level: "silent" }), browser: Browsers.ubuntu("Chrome") });
   sock.ev.on("creds.update", saveCreds);
 
-  // ===== CORRIGÉ : UNE SEULE TENTATIVE, PAS DE RÉESSAI AUTO =====
   async function askPairingCode() {
     if (CODE_DEJA_DEMANDE) {
       console.log("Code déjà demandé, j'attends :", CODE_ACTUEL);
@@ -127,7 +173,7 @@ async function start() {
     }
     if (sock.authState.creds.registered) return;
 
-    CODE_DEJA_DEMANDE = true; // Bloque les autres tentatives tout de suite
+    CODE_DEJA_DEMANDE = true;
     console.log("J'attends 20s que WhatsApp soit prêt... UNE SEULE tentative");
     await new Promise(r => setTimeout(r, 20000));
     if (sock.authState.creds.registered) return;
@@ -147,7 +193,6 @@ async function start() {
   }
 
   sock.ev.on("connection.update", async ({ connection, lastDisconnect }) => {
-    // On demande le code seulement quand WhatsApp commence à se connecter
     if (connection === "connecting" && !sock.authState.creds.registered) {
       askPairingCode();
     }
@@ -155,14 +200,16 @@ async function start() {
     if (connection === "open") {
       console.log("✅ Connecté à WhatsApp");
       STATS.whatsappStatus = "online";
+      saveStats();
     }
     if (connection === "close") {
       STATS.whatsappStatus = "offline";
+      saveStats();
       const status = lastDisconnect?.error?.output?.statusCode;
       console.log("Connexion fermée, code:", status);
       if (status === DisconnectReason.loggedOut) {
         console.log("Déconnecté, j'efface auth...");
-        try { fs.rmSync("auth", { recursive: true, force: true }); } catch {}
+        try { fs.rmSync(FINAL_AUTH_DIR, { recursive: true, force: true }); } catch {}
         CODE_DEJA_DEMANDE = false;
         CODE_ACTUEL = null;
         setTimeout(start, 5000);
