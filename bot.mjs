@@ -46,10 +46,56 @@ function addStat(source, isSuspect, text) {
 
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-bot-secret");
   res.setHeader("Content-Type", "application/json");
+
+  if (req.method === "OPTIONS") {
+    res.statusCode = 204;
+    return res.end();
+  }
+
+  // ===== NOUVEAU : REÇOIT LES MESSAGES DE L'APP =====
+  if (req.method === "POST" && (req.url === "/api/app-message" || req.url === "/app-message")) {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        let parsed = {};
+        try { parsed = JSON.parse(body || "{}"); } catch {}
+        let text = parsed.text || parsed.message || "";
+        addStat('app', false, text);
+        console.log("📱 Message App reçu:", text.slice(0, 60));
+        return res.end(JSON.stringify({ success: true, appToday: STATS.appToday, total: STATS.whatsappToday + STATS.appToday }));
+      } catch (e) {
+        return res.end(JSON.stringify({ success: false, error: e.message }));
+      }
+    });
+    return;
+  }
+
+  // ===== NOUVEAU : REÇOIT LES MESSAGES WHATSAPP (pour plus tard) =====
+  if (req.method === "POST" && req.url === "/api/whatsapp-message") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        let parsed = {};
+        try { parsed = JSON.parse(body || "{}"); } catch {}
+        addStat('whatsapp', false, parsed.text || "");
+        return res.end(JSON.stringify({ success: true }));
+      } catch (e) {
+        return res.end(JSON.stringify({ success: false }));
+      }
+    });
+    return;
+  }
+
   if (req.url === "/stats" || req.url === "/api/stats") {
     const total = STATS.whatsappToday + STATS.appToday;
-    return res.end(JSON.stringify({ success: true, whatsappToday: STATS.whatsappToday, appToday: STATS.appToday, total, suspects: STATS.suspects, lastSuspect: STATS.lastSuspect, lastSuspectText: STATS.lastSuspectText, days: STATS.days, whatsappStatus: STATS.whatsappStatus, lastUpdate: STATS.lastUpdate, lastMessageAt: STATS.lastMessageAt }));
+    const pctApp = total ? Math.round(STATS.appToday / total * 100) : 0;
+    const pctWa = total ? 100 - pctApp : 0;
+    return res.end(JSON.stringify({ success: true, whatsappToday: STATS.whatsappToday, appToday: STATS.appToday, total, pctWa, pctApp, suspects: STATS.suspects, lastSuspect: STATS.lastSuspect, lastSuspectText: STATS.lastSuspectText, days: STATS.days, whatsappStatus: STATS.whatsappStatus, lastUpdate: STATS.lastUpdate, lastMessageAt: STATS.lastMessageAt }));
   }
   if (req.url === "/" || req.url === "/health") return res.end(JSON.stringify({ success: true, status: "AITHER BOT EN LIGNE", whatsapp: STATS.whatsappStatus }));
   res.statusCode = 404; res.end(JSON.stringify({ success: false }));
