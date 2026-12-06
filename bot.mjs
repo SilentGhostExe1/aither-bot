@@ -1,7 +1,7 @@
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers
 } from "@whiskeysockets/baileys";
 import pino from "pino";
@@ -229,7 +229,15 @@ async function askAither(jid, text) {
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(FINAL_AUTH_DIR);
-  let version; try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
+  // Version actuelle de WhatsApp Web (évite l'erreur 405 « version refusée »)
+  let version;
+  try {
+    const web = await fetchLatestWaWebVersion();
+    version = web.version;
+    console.log("Version WhatsApp Web :", version.join("."), web.isLatest ? "(à jour)" : "(version par défaut, vérification impossible)");
+  } catch (e) {
+    console.log("Version WhatsApp introuvable, version par défaut utilisée :", e.message);
+  }
   const sock = makeWASocket({ auth: state, ...(version ? { version } : {}), logger: pino({ level: "silent" }), browser: Browsers.ubuntu("Chrome") });
   sock.ev.on("creds.update", saveCreds);
 
