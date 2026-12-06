@@ -93,6 +93,29 @@ function addStat(source, isSuspect, text) {
   saveStats(); // <-- SAUVEGARDE À CHAQUE MESSAGE
 }
 
+// ===== DETECTION LOCALE DE SECOURS (si AITHER ne répond pas) =====
+function detectSuspectLocal(text) {
+  if (!text) return false;
+  const t = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const mots = [
+    "ne dis a personne",
+    "ne dis pas",
+    "ne le dis pas",
+    "supprime nos messages",
+    "supprime",
+    "garde ca secret",
+    "secret",
+    "on se voit seul",
+    "seul demain",
+    "apres l'ecole",
+    "apres l ecole",
+    "je t'offre un cadeau",
+    "envoie moi une photo",
+    "tes parents doivent pas savoir"
+  ];
+  return mots.some(m => t.includes(m));
+}
+
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -104,17 +127,33 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
+  // ===== CORRIGÉ : APP - MAINTENANT IL DÉTECTE LES SUSPECTS =====
   if (req.method === "POST" && (req.url === "/api/app-message" || req.url === "/app-message")) {
     let body = "";
     req.on("data", chunk => body += chunk);
-    req.on("end", () => {
+    req.on("end", async () => {
       try {
         let parsed = {};
         try { parsed = JSON.parse(body || "{}"); } catch {}
-        let text = parsed.text || parsed.message || "";
-        addStat('app', false, text);
-        console.log("📱 Message App reçu:", text.slice(0, 60));
-        return res.end(JSON.stringify({ success: true, appToday: STATS.appToday, total: STATS.whatsappToday + STATS.appToday }));
+        let text = parsed.text || parsed.message || parsed.content || parsed.prompt || "";
+        console.log("📱 Message App reçu:", text.slice(0, 80));
+
+        // On demande à AITHER comme pour WhatsApp pour avoir le vrai suspect
+        let isSuspect = false;
+        let aitherReply = null;
+        try {
+          const result = await askAither("app-" + (parsed.userId || parsed.user || "user"), text);
+          isSuspect = result.suspect;
+          aitherReply = result.reply;
+          console.log("APP - Suspect ? :", isSuspect);
+        } catch (e) {
+          console.log("Erreur askAither pour app, fallback local:", e.message);
+          isSuspect = detectSuspectLocal(text);
+          console.log("APP - Suspect local ? :", isSuspect);
+        }
+
+        addStat('app', isSuspect, text);
+        return res.end(JSON.stringify({ success: true, suspect: isSuspect, reply: aitherReply, appToday: STATS.appToday, total: STATS.whatsappToday + STATS.appToday }));
       } catch (e) {
         return res.end(JSON.stringify({ success: false, error: e.message }));
       }
@@ -122,15 +161,24 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // ===== CORRIGÉ : WHATSAPP MANUEL AUSSI =====
   if (req.method === "POST" && req.url === "/api/whatsapp-message") {
     let body = "";
     req.on("data", chunk => body += chunk);
-    req.on("end", () => {
+    req.on("end", async () => {
       try {
         let parsed = {};
         try { parsed = JSON.parse(body || "{}"); } catch {}
-        addStat('whatsapp', false, parsed.text || "");
-        return res.end(JSON.stringify({ success: true }));
+        let text = parsed.text || parsed.message || "";
+        let isSuspect = false;
+        try {
+          const result = await askAither("wa-manual-" + (parsed.userId || "user"), text);
+          isSuspect = result.suspect;
+        } catch {
+          isSuspect = detectSuspectLocal(text);
+        }
+        addStat('whatsapp', isSuspect, text);
+        return res.end(JSON.stringify({ success: true, suspect: isSuspect }));
       } catch (e) {
         return res.end(JSON.stringify({ success: false, error: e.message }));
       }
