@@ -29,7 +29,6 @@ console.log("PHONE utilisé:", PHONE);
 
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
-let NB_TENTATIVES = 0;
 
 const histories = new Map();
 let STATS = { whatsappToday: 0, appToday: 0, totalMessages: 0, suspects: 0, lastSuspect: null, lastSuspectText: null, days: {}, lastUpdate: null, whatsappStatus: "offline", lastMessageAt: null };
@@ -74,23 +73,21 @@ async function start() {
   const sock = makeWASocket({ auth: state, ...(version ? { version } : {}), logger: pino({ level: "silent" }), browser: Browsers.ubuntu("Chrome") });
   sock.ev.on("creds.update", saveCreds);
 
+  // ===== CORRIGÉ : UNE SEULE TENTATIVE, PAS DE RÉESSAI AUTO =====
   async function askPairingCode() {
     if (CODE_DEJA_DEMANDE) {
       console.log("Code déjà demandé, j'attends :", CODE_ACTUEL);
       return;
     }
     if (sock.authState.creds.registered) return;
-    if (NB_TENTATIVES >= 3) {
-      console.log("Trop de tentatives, j'arrête. Vérifie ton PHONE.");
-      return;
-    }
-    NB_TENTATIVES++;
-    console.log(`Tentative ${NB_TENTATIVES}/3 - J'attends 12s que WhatsApp soit prêt...`);
-    await new Promise(r => setTimeout(r, 12000));
+
+    CODE_DEJA_DEMANDE = true; // Bloque les autres tentatives tout de suite
+    console.log("J'attends 20s que WhatsApp soit prêt... UNE SEULE tentative");
+    await new Promise(r => setTimeout(r, 20000));
     if (sock.authState.creds.registered) return;
+
     try {
       const code = await sock.requestPairingCode(PHONE);
-      CODE_DEJA_DEMANDE = true;
       CODE_ACTUEL = code;
       console.log("========================================");
       console.log("CODE DE JUMELAGE :", code);
@@ -98,14 +95,17 @@ async function start() {
       console.log("========================================");
     } catch (e) {
       console.error("Erreur code :", e.message);
-      console.log("Je réessaie dans 25s, ne touche à rien...");
-      setTimeout(askPairingCode, 25000);
+      console.log("STOP. Je ne réessaie PAS tout seul.");
+      console.log("Ne fais pas Redeploy. Attends 24h et réessaie UNE fois.");
     }
   }
 
-  askPairingCode();
-
   sock.ev.on("connection.update", async ({ connection, lastDisconnect }) => {
+    // On demande le code seulement quand WhatsApp commence à se connecter
+    if (connection === "connecting" && !sock.authState.creds.registered) {
+      askPairingCode();
+    }
+
     if (connection === "open") {
       console.log("✅ Connecté à WhatsApp");
       STATS.whatsappStatus = "online";
@@ -119,7 +119,6 @@ async function start() {
         try { fs.rmSync("auth", { recursive: true, force: true }); } catch {}
         CODE_DEJA_DEMANDE = false;
         CODE_ACTUEL = null;
-        NB_TENTATIVES = 0;
         setTimeout(start, 5000);
         return;
       }
