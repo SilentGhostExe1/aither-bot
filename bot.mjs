@@ -249,9 +249,7 @@ async function start() {
     if (sock.authState.creds.registered) return;
 
     CODE_DEJA_DEMANDE = true;
-    console.log("J'attends 20s que WhatsApp soit prêt... UNE SEULE tentative");
-    await new Promise(r => setTimeout(r, 20000));
-    if (sock.authState.creds.registered) return;
+    console.log("Demande du code de jumelage...");
 
     try {
       const code = await sock.requestPairingCode(PHONE);
@@ -262,13 +260,13 @@ async function start() {
       console.log("========================================");
     } catch (e) {
       console.error("Erreur code :", e.message);
-      console.log("STOP. Je ne réessaie PAS tout seul.");
-      console.log("Ne fais pas Redeploy. Attends 24h et réessaie UNE fois.");
+      CODE_DEJA_DEMANDE = false; // permet une nouvelle demande au prochain qr
     }
   }
 
-  sock.ev.on("connection.update", async ({ connection, lastDisconnect }) => {
-    if (connection === "connecting" && !sock.authState.creds.registered) {
+  sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
+    // L'événement qr signifie que le socket est prêt : c'est le bon moment pour demander le code
+    if (qr && !sock.authState.creds.registered) {
       askPairingCode();
     }
 
