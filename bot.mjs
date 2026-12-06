@@ -67,7 +67,6 @@ function loadStats() {
       const loaded = JSON.parse(fs.readFileSync(FINAL_STATS_FILE, "utf8"));
       STATS = { ...STATS, ...loaded };
       console.log("📊 Stats restaurées depuis", FINAL_STATS_FILE, "total:", STATS.totalMessages);
-      // Recalcule aujourd'hui
       const today = getTodayKey();
       if (STATS.days[today]) {
         STATS.whatsappToday = STATS.days[today].wa || 0;
@@ -90,10 +89,10 @@ function addStat(source, isSuspect, text) {
   STATS.lastUpdate = new Date().toISOString(); STATS.lastMessageAt = new Date().toISOString();
   if (isSuspect) { STATS.suspects++; STATS.lastSuspect = new Date().toISOString(); STATS.lastSuspectText = text ? text.slice(0, 120) : null; }
   STATS.whatsappToday = STATS.days[today].wa; STATS.appToday = STATS.days[today].app;
-  saveStats(); // <-- SAUVEGARDE À CHAQUE MESSAGE
+  saveStats();
 }
 
-// ===== DETECTION LOCALE DE SECOURS (si AITHER ne répond pas) =====
+// ===== DETECTION LOCALE DE SECOURS =====
 function detectSuspectLocal(text) {
   if (!text) return false;
   const t = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -127,7 +126,7 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
-  // ===== CORRIGÉ : APP - MAINTENANT IL DÉTECTE LES SUSPECTS =====
+  // ===== CORRIGÉ : APP - NE BLOQUE PLUS SUR AITHER =====
   if (req.method === "POST" && (req.url === "/api/app-message" || req.url === "/app-message")) {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -138,21 +137,33 @@ const server = http.createServer((req, res) => {
         let text = parsed.text || parsed.message || parsed.content || parsed.prompt || "";
         console.log("📱 Message App reçu:", text.slice(0, 80));
 
-        // On demande à AITHER comme pour WhatsApp pour avoir le vrai suspect
-        let isSuspect = false;
+        // 1. DETECTION LOCALE D'ABORD - instantané, ne bloque jamais
+        let isSuspect = detectSuspectLocal(text);
+        console.log("APP - Suspect local ? :", isSuspect);
+
+        // 2. ON SAUVE TOUT DE SUITE
+        addStat('app', isSuspect, text);
+        console.log("APP - Stats sauvées, suspects =", STATS.suspects);
+
+        // 3. On essaie AITHER après, avec timeout
         let aitherReply = null;
         try {
+          console.log("APP - J'appelle AITHER...");
           const result = await askAither("app-" + (parsed.userId || parsed.user || "user"), text);
-          isSuspect = result.suspect;
           aitherReply = result.reply;
-          console.log("APP - Suspect ? :", isSuspect);
+          console.log("APP - AITHER a répondu, suspect AITHER =", result.suspect);
+          if (result.suspect && !isSuspect) {
+            STATS.suspects++;
+            STATS.lastSuspect = new Date().toISOString();
+            STATS.lastSuspectText = text.slice(0, 120);
+            saveStats();
+            isSuspect = true;
+            console.log("APP - Corrigé par AITHER, suspects =", STATS.suspects);
+          }
         } catch (e) {
-          console.log("Erreur askAither pour app, fallback local:", e.message);
-          isSuspect = detectSuspectLocal(text);
-          console.log("APP - Suspect local ? :", isSuspect);
+          console.log("APP - AITHER n'a pas répondu:", e.message);
         }
 
-        addStat('app', isSuspect, text);
         return res.end(JSON.stringify({ success: true, suspect: isSuspect, reply: aitherReply, appToday: STATS.appToday, total: STATS.whatsappToday + STATS.appToday }));
       } catch (e) {
         return res.end(JSON.stringify({ success: false, error: e.message }));
@@ -170,12 +181,12 @@ const server = http.createServer((req, res) => {
         let parsed = {};
         try { parsed = JSON.parse(body || "{}"); } catch {}
         let text = parsed.text || parsed.message || "";
-        let isSuspect = false;
+        let isSuspect = detectSuspectLocal(text);
         try {
           const result = await askAither("wa-manual-" + (parsed.userId || "user"), text);
-          isSuspect = result.suspect;
+          if (result.suspect) isSuspect = true;
         } catch {
-          isSuspect = detectSuspectLocal(text);
+          // on garde le local
         }
         addStat('whatsapp', isSuspect, text);
         return res.end(JSON.stringify({ success: true, suspect: isSuspect }));
@@ -197,15 +208,22 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
+// ===== CORRIGÉ : AVEC TIMEOUT 8s =====
 async function askAither(jid, text) {
   const recent = [...(histories.get(jid) || []), { role: "user", content: text }].slice(-10);
-  const response = await fetch(AITHER_URL, { method: "POST", headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET }, body: JSON.stringify({ messages: recent }) });
-  if (!response.ok) throw new Error("AITHER " + response.status);
-  const data = await response.json();
-  const reply = data?.reply?.trim();
-  if (!reply) throw new Error("Réponse vide");
-  histories.set(jid, [...recent, { role: "assistant", content: reply }]);
-  return { reply, suspect: !!data?.suspect };
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(AITHER_URL, { method: "POST", headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET }, body: JSON.stringify({ messages: recent }), signal: controller.signal });
+    if (!response.ok) throw new Error("AITHER " + response.status);
+    const data = await response.json();
+    const reply = data?.reply?.trim();
+    if (!reply) throw new Error("Réponse vide");
+    histories.set(jid, [...recent, { role: "assistant", content: reply }]);
+    return { reply, suspect: !!data?.suspect };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function start() {
@@ -282,7 +300,9 @@ async function start() {
         if (!text || text.length > 2000) continue;
         await sock.sendPresenceUpdate("composing", jid);
         const result = await askAither(jid, text.trim());
-        addStat('whatsapp', result.suspect, text.trim());
+        // Sécurité : si AITHER dit non mais local dit oui, on compte quand même
+        const localSuspect = detectSuspectLocal(text.trim());
+        addStat('whatsapp', result.suspect || localSuspect, text.trim());
         await sock.sendMessage(jid, { text: result.reply });
       } catch (e) { console.error("Erreur :", e.message); }
     }
