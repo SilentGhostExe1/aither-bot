@@ -496,7 +496,8 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
     if (mediaBuffer) {
       body.mediaBase64 = mediaBuffer.toString("base64");
       body.mediaType = mediaType;
-      body.mediaMime = mediaType === "audio" ? "audio/ogg" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
+      // FIX : audio/ogg;codecs=opus sinon Gemini refuse parfois le vocal WhatsApp
+      body.mediaMime = mediaType === "audio" ? "audio/ogg;codecs=opus" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
     }
     const response = await fetch(AITHER_URL, {
       method: "POST",
@@ -669,18 +670,24 @@ async function start() {
 
         // 2. Envoie l'IMAGE si OMNI en a généré une
         if (imageUrl) {
+          console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100));
+          await new Promise(r => setTimeout(r, 1000));
           try {
             if (imageUrl.startsWith("http")) {
               await sock.sendMessage(jid, { image: { url: imageUrl }, caption: "Voilà ton image 🎨" });
+              console.log("✅ Image envoyée");
             } else if (imageUrl.startsWith("data:image")) {
               const base64 = imageUrl.split(",")[1];
               const buf = Buffer.from(base64, "base64");
               await sock.sendMessage(jid, { image: buf, caption: "Voilà ton image 🎨" });
+              console.log("✅ Image base64 envoyée");
             }
           } catch (e) {
-            console.error("Erreur envoi image:", e.message);
+            console.error("❌ Erreur envoi image:", e.message);
             if (imageUrl.startsWith("http")) {
-              await sock.sendMessage(jid, { text: `🖼️ Voici ton image :\n${imageUrl}` });
+              await sock.sendMessage(jid, { text: `🖼️ Voici ton image, clique dessus :\n${imageUrl}` });
+            } else {
+              await sock.sendMessage(jid, { text: `Désolé, l'image n'a pas pu s'envoyer. Réessaie.` });
             }
           }
         }
