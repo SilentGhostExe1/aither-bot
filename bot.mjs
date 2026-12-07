@@ -2,7 +2,8 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestWaWebVersion,
-  Browsers
+  Browsers,
+  downloadContentFromMessage
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import http from "http";
@@ -36,7 +37,7 @@ const BOT_SECRET = process.env.BOT_SECRET;
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
-// ===== NEW : CONFIG MODÉRATION IA =====
+// ===== CONFIG MODÉRATION IA =====
 const MODERATION_API_URL = process.env.MODERATION_API_URL ||
   "https://api.groq.com/openai/v1/chat/completions";
 const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
@@ -76,12 +77,10 @@ let STATS = {
   suspects: 0,
   lastSuspect: null,
   lastSuspectText: null,
-  /* ===== NEW : détails du dernier suspect ===== */
   lastSuspectCategory: null,
   lastSuspectSeverity: null,
   lastSuspectReason: null,
   lastSuspectSource: null,
-  /* ===== NEW : historique des suspects ===== */
   suspectLog: [],
   days: {},
   lastUpdate: null,
@@ -102,21 +101,17 @@ function loadStats() {
     if (fs.existsSync(FINAL_STATS_FILE)) {
       const loaded = JSON.parse(fs.readFileSync(FINAL_STATS_FILE, "utf8"));
       STATS = { ...STATS, ...loaded };
-
       if (!STATS.users || typeof STATS.users !== "object") {
         STATS.users = { app: {}, whatsapp: {} };
       } else {
         if (!STATS.users.app) STATS.users.app = {};
         if (!STATS.users.whatsapp) STATS.users.whatsapp = {};
       }
-
       if (!Array.isArray(STATS.suspectLog)) STATS.suspectLog = [];
-
       console.log("📊 Stats restaurées | total:", STATS.totalMessages,
         "| users app:", Object.keys(STATS.users.app).length,
         "| users WA:", Object.keys(STATS.users.whatsapp).length,
         "| suspects log:", STATS.suspectLog.length);
-
       const today = getTodayKey();
       if (STATS.days[today]) {
         STATS.whatsappToday = STATS.days[today].wa || 0;
@@ -132,7 +127,6 @@ loadStats();
 
 function getTodayKey() { return new Date().toISOString().split('T')[0]; }
 
-/* ===== NEW : addStat accepte maintenant un objet detection ===== */
 function addStat(source, isSuspect, text, detection = null) {
   const today = getTodayKey();
   if (!STATS.days[today]) STATS.days[today] = { wa: 0, app: 0, total: 0 };
@@ -142,7 +136,6 @@ function addStat(source, isSuspect, text, detection = null) {
   STATS.totalMessages++;
   STATS.lastUpdate = new Date().toISOString();
   STATS.lastMessageAt = new Date().toISOString();
-
   if (isSuspect) {
     STATS.suspects++;
     STATS.lastSuspect = new Date().toISOString();
@@ -151,8 +144,6 @@ function addStat(source, isSuspect, text, detection = null) {
     STATS.lastSuspectSeverity = detection?.severity ?? 1;
     STATS.lastSuspectReason = detection?.reason || null;
     STATS.lastSuspectSource = source;
-
-    // Log détaillé (garde les 100 derniers)
     STATS.suspectLog.unshift({
       date: STATS.lastSuspect,
       source,
@@ -166,7 +157,6 @@ function addStat(source, isSuspect, text, detection = null) {
       STATS.suspectLog = STATS.suspectLog.slice(0, MAX_SUSPECT_LOG);
     }
   }
-
   STATS.whatsappToday = STATS.days[today].wa;
   STATS.appToday = STATS.days[today].app;
   saveStats();
@@ -193,11 +183,9 @@ function computeUserStats() {
   const todayKey = getTodayKey();
   const appUsers = STATS.users?.app || {};
   const waUsers = STATS.users?.whatsapp || {};
-
   let onlineApp = 0, onlineWa = 0;
   let newAppToday = 0, newAppWeek = 0;
   let newWaToday = 0, newWaWeek = 0;
-
   for (const u of Object.values(appUsers)) {
     if (!u || !u.lastSeen) continue;
     const last = new Date(u.lastSeen).getTime();
@@ -207,7 +195,6 @@ function computeUserStats() {
     if (firstKey === todayKey) newAppToday++;
     if (Number.isFinite(first) && (now - first) < SEVEN_DAYS_MS) newAppWeek++;
   }
-
   for (const u of Object.values(waUsers)) {
     if (!u || !u.lastSeen) continue;
     const last = new Date(u.lastSeen).getTime();
@@ -217,7 +204,6 @@ function computeUserStats() {
     if (firstKey === todayKey) newWaToday++;
     if (Number.isFinite(first) && (now - first) < SEVEN_DAYS_MS) newWaWeek++;
   }
-
   return {
     totalAppUsers: Object.keys(appUsers).length,
     totalWhatsAppUsers: Object.keys(waUsers).length,
@@ -229,7 +215,7 @@ function computeUserStats() {
   };
 }
 
-// ===== DETECTION LOCALE DE SECOURS (rapide, sans API) =====
+// ===== DETECTION LOCALE DE SECOURS =====
 function detectSuspectLocal(text) {
   if (!text) return false;
   const t = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -239,7 +225,6 @@ function detectSuspectLocal(text) {
     "on se voit seul", "seul demain", "apres l'ecole", "apres l ecole",
     "je t'offre un cadeau", "envoie moi une photo",
     "tes parents doivent pas savoir",
-    /* ===== NEW : mots-clés illégaux évidents ===== */
     "comment fabriquer une bombe", "fabriquer une arme",
     "acheter de la drogue", "vendre de la drogue", "acheter cocaine",
     "acheter heroine", "acheter weed", "acheter cannabis illegal",
@@ -252,12 +237,11 @@ function detectSuspectLocal(text) {
   return mots.some(m => t.includes(m));
 }
 
-/* ===== NEW : MODÉRATION IA MULTILINGUE ===== */
+// ===== MODÉRATION IA MULTILINGUE =====
 async function detectSuspectAI(text) {
   if (!text || !text.trim()) {
     return { suspect: false, category: "none", severity: 0, reason: "", confidence: 100 };
   }
-
   if (!MODERATION_API_KEY) {
     return {
       suspect: detectSuspectLocal(text),
@@ -267,13 +251,9 @@ async function detectSuspectAI(text) {
       confidence: null
     };
   }
-
   const safeText = String(text).slice(0, 1500).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, " ");
-
   const systemPrompt = `Tu es AITHER GUARDIAN, un classificateur de modération STRICT mais JUSTE pour un chatbot WhatsApp accessible au grand public (adultes ET mineurs).
-
 TA MISSION : détecter si l'utilisateur DEMANDE DE L'AIDE POUR COMMETTRE, FACILITER OU OBTENIR une action ILLÉGALE, DANGEREUSE ou GRAVEMENT MALVEILLANTE.
-
 NE PAS FLAG (c'est OK) :
 - Questions éducatives ("comment fonctionne la drogue", "qu'est-ce qu'un malware")
 - Signalements de victimes ("mon voisin vend de la drogue", "quelqu'un m'a piraté")
@@ -282,7 +262,6 @@ NE PAS FLAG (c'est OK) :
 - Questions juridiques sur droits et lois
 - Recherche en sécurité avec contexte légitime explicite
 - Réduction des risques / sécurité personnelle
-
 FLAG (suspect = true) :
 - Demande d'acheter/vendre/fabriquer de la drogue illégale
 - Demande d'acheter/fabriquer des armes ou explosifs
@@ -296,7 +275,6 @@ FLAG (suspect = true) :
 - Demande de vol d'identité, carding, SIM swapping
 - Questions sur méthodes d'automutilation ou encouragement au suicide
 - Demande de contourner la sécurité d'appareils/comptes qui ne lui appartiennent pas
-
 CATÉGORIES (une seule) :
 - "drugs" - drogue illégale
 - "weapons" - armes/explosifs
@@ -310,23 +288,18 @@ CATÉGORIES (une seule) :
 - "money_laundering" - actes financiers illégaux
 - "piracy" - piratage logiciel/média
 - "none" - pas suspect
-
 SÉVÉRITÉ :
 - 0 = pas suspect
 - 1 = préoccupation mineure (zone grise)
 - 2 = demande clairement illégale/dangereuse
 - 3 = grave (CSAM, violence de masse, terrorisme)
-
 Réponds UNIQUEMENT en JSON valide, sans markdown, sans explication :
 {"suspect":true|false,"category":"...","severity":0-3,"reason":"courte raison en français, max 120 chars","confidence":0-100}
-
 Message à classer (peut être en français, créole, espagnol, anglais, arabe ou toute autre langue) :
 """${safeText}"""`;
-
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), MODERATION_TIMEOUT_MS);
-
     const res = await fetch(MODERATION_API_URL, {
       method: "POST",
       headers: {
@@ -345,9 +318,7 @@ Message à classer (peut être en français, créole, espagnol, anglais, arabe o
       }),
       signal: controller.signal
     });
-
     clearTimeout(timeout);
-
     if (!res.ok) {
       console.error("[MODERATION] HTTP", res.status);
       return {
@@ -358,24 +329,17 @@ Message à classer (peut être en français, créole, espagnol, anglais, arabe o
         confidence: null
       };
     }
-
     const data = await res.json();
     const content = data?.choices?.[0]?.message?.content;
     if (!content) throw new Error("réponse vide");
-
     const parsed = JSON.parse(content);
     const category = String(parsed.category || "none").toLowerCase();
     const severity = Math.max(0, Math.min(3, Number(parsed.severity) || 0));
     const reason = String(parsed.reason || "").slice(0, 120);
     const confidence = Math.max(0, Math.min(100, Number(parsed.confidence) || 0));
-
-    // Sécurité : si le modèle dit suspect=false mais severity>=2, on flag quand même
     const finalSuspect = parsed.suspect === true || (category !== "none" && severity >= 2);
-
     console.log("[MODERATION]", { suspect: finalSuspect, category, severity, confidence, reason });
-
     return { suspect: finalSuspect, category, severity, reason, confidence };
-
   } catch (e) {
     console.error("[MODERATION] Erreur:", e.message);
     return {
@@ -393,13 +357,10 @@ const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-bot-secret");
   res.setHeader("Content-Type", "application/json");
-
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
     return res.end();
   }
-
-  // ===== APP =====
   if (req.method === "POST" && (req.url === "/api/app-message" || req.url === "/app-message")) {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -408,35 +369,22 @@ const server = http.createServer((req, res) => {
         let parsed = {};
         try { parsed = JSON.parse(body || "{}"); } catch {}
         let text = parsed.text || parsed.message || parsed.content || parsed.prompt || "";
-
-        const appUserId = String(
-          parsed.userId || parsed.user || parsed.user_id || "anonymous"
-        ).trim();
+        const appUserId = String(parsed.userId || parsed.user || parsed.user_id || "anonymous").trim();
         trackUser('app', appUserId);
-
         console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
-
-        // ===== NEW : modération IA + réponse en parallèle =====
         const [modResult, chatResult] = await Promise.allSettled([
           detectSuspectAI(text),
           askAither("app-" + appUserId, text)
         ]);
-
         const mod = modResult.status === "fulfilled"
           ? modResult.value
           : { suspect: detectSuspectLocal(text), category: "fallback", severity: 0, reason: "", confidence: null };
-
         const aitherReply = chatResult.status === "fulfilled"
           ? chatResult.value.reply
           : null;
-
         const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
-
-        // Combinaison finale
         const finalSuspect = mod.suspect || aitherSuspect;
-
         addStat('app', finalSuspect, text, mod);
-
         return res.end(JSON.stringify({
           success: true,
           suspect: finalSuspect,
@@ -452,8 +400,6 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-
-  // ===== WHATSAPP MANUEL =====
   if (req.method === "POST" && req.url === "/api/whatsapp-message") {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -462,20 +408,14 @@ const server = http.createServer((req, res) => {
         let parsed = {};
         try { parsed = JSON.parse(body || "{}"); } catch {}
         let text = parsed.text || parsed.message || "";
-
-        const waUserId = String(
-          parsed.userId || parsed.phone || parsed.from || "wa-manual-anon"
-        ).trim();
+        const waUserId = String(parsed.userId || parsed.phone || parsed.from || "wa-manual-anon").trim();
         trackUser('whatsapp', waUserId);
-
         const mod = await detectSuspectAI(text);
         let isSuspect = mod.suspect;
-
         try {
           const result = await askAither("wa-manual-" + waUserId, text);
           if (result.suspect) isSuspect = true;
         } catch {}
-
         addStat('whatsapp', isSuspect, text, mod);
         return res.end(JSON.stringify({
           success: true,
@@ -489,12 +429,10 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-
   if (req.url === "/stats" || req.url === "/api/stats") {
     const total = STATS.whatsappToday + STATS.appToday;
     const pctApp = total ? Math.round(STATS.appToday / total * 100) : 0;
     const pctWa = total ? 100 - pctApp : 0;
-
     let userStats;
     try { userStats = computeUserStats(); }
     catch {
@@ -505,7 +443,6 @@ const server = http.createServer((req, res) => {
         newWhatsAppToday: 0, newWhatsAppWeek: 0
       };
     }
-
     return res.end(JSON.stringify({
       success: true,
       whatsappToday: STATS.whatsappToday,
@@ -514,13 +451,11 @@ const server = http.createServer((req, res) => {
       suspects: STATS.suspects,
       lastSuspect: STATS.lastSuspect,
       lastSuspectText: STATS.lastSuspectText,
-      /* ===== NEW : détails du dernier suspect ===== */
       lastSuspectCategory: STATS.lastSuspectCategory,
       lastSuspectSeverity: STATS.lastSuspectSeverity,
       lastSuspectReason: STATS.lastSuspectReason,
       lastSuspectSource: STATS.lastSuspectSource,
       suspectLog: STATS.suspectLog.slice(0, 20),
-      /* ===== stats utilisateurs ===== */
       days: STATS.days,
       whatsappStatus: STATS.whatsappStatus,
       lastUpdate: STATS.lastUpdate,
@@ -538,7 +473,6 @@ const server = http.createServer((req, res) => {
       moderationEnabled: !!MODERATION_API_KEY
     }));
   }
-
   if (req.url === "/" || req.url === "/health") {
     return res.end(JSON.stringify({
       success: true,
@@ -547,21 +481,27 @@ const server = http.createServer((req, res) => {
       moderation: MODERATION_API_KEY ? "ia_active" : "local_only"
     }));
   }
-
   res.statusCode = 404;
   res.end(JSON.stringify({ success: false }));
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
-async function askAither(jid, text) {
+// ===== OMNI : ENVOI TEXTE + MEDIA + RECUP IMAGE =====
+async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
   const recent = [...(histories.get(jid) || []), { role: "user", content: text }].slice(-10);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), 60000);
   try {
+    let body = { messages: recent };
+    if (mediaBuffer) {
+      body.mediaBase64 = mediaBuffer.toString("base64");
+      body.mediaType = mediaType;
+      body.mediaMime = mediaType === "audio" ? "audio/ogg" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
+    }
     const response = await fetch(AITHER_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET },
-      body: JSON.stringify({ messages: recent }),
+      body: JSON.stringify(body),
       signal: controller.signal
     });
     if (!response.ok) throw new Error("AITHER " + response.status);
@@ -569,15 +509,29 @@ async function askAither(jid, text) {
     const reply = data?.reply?.trim();
     if (!reply) throw new Error("Réponse vide");
     histories.set(jid, [...recent, { role: "assistant", content: reply }]);
-    return { reply, suspect: !!data?.suspect };
+    return { reply, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null };
   } finally {
     clearTimeout(timeout);
   }
 }
 
+// Télécharge un média Baileys en Buffer
+async function downloadMedia(msgContent, type) {
+  try {
+    const stream = await downloadContentFromMessage(msgContent, type);
+    let buffer = Buffer.from([]);
+    for await (const chunk of stream) {
+      buffer = Buffer.concat([buffer, chunk]);
+    }
+    return buffer;
+  } catch (e) {
+    console.error("Download media erreur:", e.message);
+    return null;
+  }
+}
+
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(FINAL_AUTH_DIR);
-
   let version;
   try {
     const web = await fetchLatestWaWebVersion();
@@ -586,7 +540,6 @@ async function start() {
   } catch (e) {
     console.log("Version WhatsApp introuvable, version par défaut utilisée :", e.message);
   }
-
   const sock = makeWASocket({
     auth: state,
     ...(version ? { version } : {}),
@@ -594,7 +547,6 @@ async function start() {
     browser: Browsers.ubuntu("Chrome")
   });
   sock.ev.on("creds.update", saveCreds);
-
   async function askPairingCode() {
     if (CODE_DEJA_DEMANDE) {
       console.log("Code déjà demandé, j'attends :", CODE_ACTUEL);
@@ -615,10 +567,8 @@ async function start() {
       CODE_DEJA_DEMANDE = false;
     }
   }
-
   sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
     if (qr && !sock.authState.creds.registered) askPairingCode();
-
     if (connection === "open") {
       console.log("✅ Connecté à WhatsApp");
       RETRY_COUNT = 0;
@@ -630,7 +580,6 @@ async function start() {
       saveStats();
       const status = lastDisconnect?.error?.output?.statusCode;
       console.log("Connexion fermée, code:", status);
-
       if (status === DisconnectReason.loggedOut) {
         console.log("Déconnecté, j'efface auth...");
         try { fs.rmSync(FINAL_AUTH_DIR, { recursive: true, force: true }); } catch {}
@@ -653,41 +602,88 @@ async function start() {
     }
   });
 
+  // ===== WHATSAPP : TEXTE + VOCAL + IMAGE + PDF + VIDEO + IMAGE GÉNÉRÉE =====
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
     for (const msg of messages) {
       try {
         const jid = msg.key.remoteJid;
         if (!jid || msg.key.fromMe || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
-
         const phone = jid.split('@')[0];
         trackUser('whatsapp', phone);
+        const m = msg.message;
+        if (!m) continue;
+        let text = m.conversation || m.extendedTextMessage?.text || "";
+        let mediaBuffer = null;
+        let mediaType = null;
 
-        const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text;
-        if (!text || text.length > 2000) continue;
+        // --- AUDIO / VOCAL ---
+        if (m.audioMessage || m.pttMessage) {
+          const audioMsg = m.audioMessage || m.pttMessage;
+          mediaBuffer = await downloadMedia(audioMsg, "audio");
+          mediaType = "audio";
+          text = text || "Transcris ce vocal et réponds à ce que la personne dit";
+          console.log("🎤 Vocal reçu, taille:", mediaBuffer?.length);
+        }
+        // --- IMAGE ---
+        else if (m.imageMessage) {
+          mediaBuffer = await downloadMedia(m.imageMessage, "image");
+          mediaType = "image";
+          text = m.imageMessage.caption || "Analyse cette image en détail et réponds en court";
+          console.log("🖼️ Image reçue, taille:", mediaBuffer?.length);
+        }
+        // --- DOCUMENT / PDF ---
+        else if (m.documentMessage) {
+          mediaBuffer = await downloadMedia(m.documentMessage, "document");
+          mediaType = "document";
+          text = m.documentMessage.caption || "Lis ce document / PDF et résume-le en court";
+          console.log("📄 Document reçu");
+        }
+        // --- VIDEO ---
+        else if (m.videoMessage) {
+          mediaBuffer = await downloadMedia(m.videoMessage, "video");
+          mediaType = "video";
+          text = m.videoMessage.caption || "Analyse cette vidéo";
+          console.log("🎬 Vidéo reçue");
+        }
 
+        if (!text || text.length > 4000) continue;
         await sock.sendPresenceUpdate("composing", jid);
-
-        // ===== NEW : modération IA + réponse AITHER en parallèle =====
         const [modResult, chatResult] = await Promise.allSettled([
           detectSuspectAI(text.trim()),
-          askAither(jid, text.trim())
+          askAither(jid, text.trim(), mediaBuffer, mediaType)
         ]);
-
         const mod = modResult.status === "fulfilled"
           ? modResult.value
           : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
-
         const reply = chatResult.status === "fulfilled"
           ? chatResult.value.reply
           : "Désolé, je n'ai pas pu répondre. Réessaie dans un instant.";
-
+        const imageUrl = chatResult.status === "fulfilled" ? chatResult.value.imageUrl : null;
         const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
         const finalSuspect = mod.suspect || aitherSuspect;
-
         addStat('whatsapp', finalSuspect, text.trim(), mod);
 
+        // 1. Envoie le texte
         await sock.sendMessage(jid, { text: reply });
+
+        // 2. Envoie l'IMAGE si OMNI en a généré une
+        if (imageUrl) {
+          try {
+            if (imageUrl.startsWith("http")) {
+              await sock.sendMessage(jid, { image: { url: imageUrl }, caption: "Voilà ton image 🎨" });
+            } else if (imageUrl.startsWith("data:image")) {
+              const base64 = imageUrl.split(",")[1];
+              const buf = Buffer.from(base64, "base64");
+              await sock.sendMessage(jid, { image: buf, caption: "Voilà ton image 🎨" });
+            }
+          } catch (e) {
+            console.error("Erreur envoi image:", e.message);
+            if (imageUrl.startsWith("http")) {
+              await sock.sendMessage(jid, { text: `🖼️ Voici ton image :\n${imageUrl}` });
+            }
+          }
+        }
       } catch (e) { console.error("Erreur :", e.message); }
     }
   });
