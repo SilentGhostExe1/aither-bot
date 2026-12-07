@@ -496,8 +496,10 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
     if (mediaBuffer) {
       body.mediaBase64 = mediaBuffer.toString("base64");
       body.mediaType = mediaType;
-      // FIX : audio/ogg;codecs=opus sinon Gemini refuse parfois le vocal WhatsApp
       body.mediaMime = mediaType === "audio" ? "audio/ogg;codecs=opus" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
+      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length);
+    } else if (mediaType) {
+      console.log("[RAILWAY] ⚠️ mediaBuffer NULL pour", mediaType, "- téléchargement Baileys échoué, on envoie sans média");
     }
     const response = await fetch(AITHER_URL, {
       method: "POST",
@@ -519,14 +521,16 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
 // Télécharge un média Baileys en Buffer
 async function downloadMedia(msgContent, type) {
   try {
+    console.log("[DOWNLOAD] Début:", type);
     const stream = await downloadContentFromMessage(msgContent, type);
     let buffer = Buffer.from([]);
     for await (const chunk of stream) {
       buffer = Buffer.concat([buffer, chunk]);
     }
-    return buffer;
+    console.log("[DOWNLOAD] OK:", type, "taille:", buffer.length);
+    return buffer.length > 0 ? buffer : null;
   } catch (e) {
-    console.error("Download media erreur:", e.message);
+    console.error("❌ Download media erreur:", type, e.message);
     return null;
   }
 }
@@ -630,21 +634,21 @@ async function start() {
         else if (m.imageMessage) {
           mediaBuffer = await downloadMedia(m.imageMessage, "image");
           mediaType = "image";
-          text = m.imageMessage.caption || "Analyse cette image en détail et réponds en court";
+          text = m.imageMessage.caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
           console.log("🖼️ Image reçue, taille:", mediaBuffer?.length);
         }
         // --- DOCUMENT / PDF ---
         else if (m.documentMessage) {
           mediaBuffer = await downloadMedia(m.documentMessage, "document");
           mediaType = "document";
-          text = m.documentMessage.caption || "Lis ce document / PDF et résume-le en court";
+          text = m.documentMessage.caption || "Lis ce fichier et résume-le en court";
           console.log("📄 Document reçu");
         }
         // --- VIDEO ---
         else if (m.videoMessage) {
           mediaBuffer = await downloadMedia(m.videoMessage, "video");
           mediaType = "video";
-          text = m.videoMessage.caption || "Analyse cette vidéo";
+          text = m.videoMessage.caption || "Décris ce que tu vois dans ce fichier";
           console.log("🎬 Vidéo reçue");
         }
 
