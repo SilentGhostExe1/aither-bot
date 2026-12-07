@@ -14,7 +14,6 @@ const DATA_DIR = process.env.DATA_DIR || "/data";
 const AUTH_DIR = path.join(DATA_DIR, "auth");
 const STATS_FILE = path.join(DATA_DIR, "stats.json");
 
-// Si /data n'existe pas (en local), on utilise le dossier local
 let USE_DATA_DIR = DATA_DIR;
 try {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -37,9 +36,22 @@ const BOT_SECRET = process.env.BOT_SECRET;
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
+// ===== NEW : CONFIG MODÉRATION IA =====
+const MODERATION_API_URL = process.env.MODERATION_API_URL ||
+  "https://api.groq.com/openai/v1/chat/completions";
+const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
+  process.env.GROQ_API_KEY;
+const MODERATION_MODEL = process.env.MODERATION_MODEL ||
+  "llama-3.3-70b-versatile";
+const MODERATION_TIMEOUT_MS = 6000;
+
 if (!AITHER_URL || !BOT_SECRET || !PHONE) {
   console.error("AITHER_URL, BOT_SECRET ou PHONE manquant");
   process.exit(1);
+}
+
+if (!MODERATION_API_KEY) {
+  console.warn("⚠️ MODERATION_API_KEY / GROQ_API_KEY absent — la modération IA ne fonctionnera pas (fallback local uniquement)");
 }
 
 console.log("PHONE utilisé:", PHONE);
@@ -52,9 +64,9 @@ let RETRY_COUNT = 0;
 
 const histories = new Map();
 
-/* ===== NEW : CONSTANTES POUR LES STATS UTILISATEURS ===== */
-const ONLINE_WINDOW_MS = 5 * 60 * 1000;          // "en ligne" = actif dans les 5 dernières minutes
-const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;   // fenêtre "cette semaine" = 7 derniers jours
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_SUSPECT_LOG = 100;
 
 // ===== STATS PERSISTANTES =====
 let STATS = {
@@ -64,15 +76,18 @@ let STATS = {
   suspects: 0,
   lastSuspect: null,
   lastSuspectText: null,
+  /* ===== NEW : détails du dernier suspect ===== */
+  lastSuspectCategory: null,
+  lastSuspectSeverity: null,
+  lastSuspectReason: null,
+  lastSuspectSource: null,
+  /* ===== NEW : historique des suspects ===== */
+  suspectLog: [],
   days: {},
   lastUpdate: null,
   whatsappStatus: "offline",
   lastMessageAt: null,
-  /* ===== NEW : suivi des utilisateurs ===== */
-  users: {
-    app: {},        // { userId: { firstSeen, lastSeen, msgCount } }
-    whatsapp: {}    // { phone:    { firstSeen, lastSeen, msgCount } }
-  }
+  users: { app: {}, whatsapp: {} }
 };
 
 function saveStats() {
@@ -88,18 +103,19 @@ function loadStats() {
       const loaded = JSON.parse(fs.readFileSync(FINAL_STATS_FILE, "utf8"));
       STATS = { ...STATS, ...loaded };
 
-      /* ===== NEW : garantir que STATS.users existe (rétro-compat) ===== */
       if (!STATS.users || typeof STATS.users !== "object") {
         STATS.users = { app: {}, whatsapp: {} };
       } else {
-        if (!STATS.users.app || typeof STATS.users.app !== "object") STATS.users.app = {};
-        if (!STATS.users.whatsapp || typeof STATS.users.whatsapp !== "object") STATS.users.whatsapp = {};
+        if (!STATS.users.app) STATS.users.app = {};
+        if (!STATS.users.whatsapp) STATS.users.whatsapp = {};
       }
 
-      console.log("📊 Stats restaurées depuis", FINAL_STATS_FILE,
-        "| total messages:", STATS.totalMessages,
+      if (!Array.isArray(STATS.suspectLog)) STATS.suspectLog = [];
+
+      console.log("📊 Stats restaurées | total:", STATS.totalMessages,
         "| users app:", Object.keys(STATS.users.app).length,
-        "| users WA:", Object.keys(STATS.users.whatsapp).length);
+        "| users WA:", Object.keys(STATS.users.whatsapp).length,
+        "| suspects log:", STATS.suspectLog.length);
 
       const today = getTodayKey();
       if (STATS.days[today]) {
@@ -116,18 +132,46 @@ loadStats();
 
 function getTodayKey() { return new Date().toISOString().split('T')[0]; }
 
-function addStat(source, isSuspect, text) {
+/* ===== NEW : addStat accepte maintenant un objet detection ===== */
+function addStat(source, isSuspect, text, detection = null) {
   const today = getTodayKey();
   if (!STATS.days[today]) STATS.days[today] = { wa: 0, app: 0, total: 0 };
-  if (source === 'whatsapp') STATS.days[today].wa++; else STATS.days[today].app++;
-  STATS.days[today].total++; STATS.totalMessages++;
-  STATS.lastUpdate = new Date().toISOString(); STATS.lastMessageAt = new Date().toISOString();
-  if (isSuspect) { STATS.suspects++; STATS.lastSuspect = new Date().toISOString(); STATS.lastSuspectText = text ? text.slice(0, 120) : null; }
-  STATS.whatsappToday = STATS.days[today].wa; STATS.appToday = STATS.days[today].app;
+  if (source === 'whatsapp') STATS.days[today].wa++;
+  else STATS.days[today].app++;
+  STATS.days[today].total++;
+  STATS.totalMessages++;
+  STATS.lastUpdate = new Date().toISOString();
+  STATS.lastMessageAt = new Date().toISOString();
+
+  if (isSuspect) {
+    STATS.suspects++;
+    STATS.lastSuspect = new Date().toISOString();
+    STATS.lastSuspectText = text ? text.slice(0, 200) : null;
+    STATS.lastSuspectCategory = detection?.category || "unknown";
+    STATS.lastSuspectSeverity = detection?.severity ?? 1;
+    STATS.lastSuspectReason = detection?.reason || null;
+    STATS.lastSuspectSource = source;
+
+    // Log détaillé (garde les 100 derniers)
+    STATS.suspectLog.unshift({
+      date: STATS.lastSuspect,
+      source,
+      text: text ? text.slice(0, 300) : "",
+      category: detection?.category || "unknown",
+      severity: detection?.severity ?? 1,
+      reason: detection?.reason || "",
+      confidence: detection?.confidence ?? null
+    });
+    if (STATS.suspectLog.length > MAX_SUSPECT_LOG) {
+      STATS.suspectLog = STATS.suspectLog.slice(0, MAX_SUSPECT_LOG);
+    }
+  }
+
+  STATS.whatsappToday = STATS.days[today].wa;
+  STATS.appToday = STATS.days[today].app;
   saveStats();
 }
 
-/* ===== NEW : TRACKING UTILISATEURS ===== */
 function trackUser(source, userId) {
   if (!userId) return;
   if (!STATS.users) STATS.users = { app: {}, whatsapp: {} };
@@ -144,7 +188,6 @@ function trackUser(source, userId) {
   saveStats();
 }
 
-/* ===== NEW : CALCUL DES AGRÉGATS UTILISATEURS ===== */
 function computeUserStats() {
   const now = Date.now();
   const todayKey = getTodayKey();
@@ -160,7 +203,6 @@ function computeUserStats() {
     const last = new Date(u.lastSeen).getTime();
     const first = new Date(u.firstSeen).getTime();
     if (Number.isFinite(last) && (now - last) < ONLINE_WINDOW_MS) onlineApp++;
-
     const firstKey = String(u.firstSeen || "").slice(0, 10);
     if (firstKey === todayKey) newAppToday++;
     if (Number.isFinite(first) && (now - first) < SEVEN_DAYS_MS) newAppWeek++;
@@ -171,7 +213,6 @@ function computeUserStats() {
     const last = new Date(u.lastSeen).getTime();
     const first = new Date(u.firstSeen).getTime();
     if (Number.isFinite(last) && (now - last) < ONLINE_WINDOW_MS) onlineWa++;
-
     const firstKey = String(u.firstSeen || "").slice(0, 10);
     if (firstKey === todayKey) newWaToday++;
     if (Number.isFinite(first) && (now - first) < SEVEN_DAYS_MS) newWaWeek++;
@@ -188,27 +229,163 @@ function computeUserStats() {
   };
 }
 
-// ===== DETECTION LOCALE DE SECOURS =====
+// ===== DETECTION LOCALE DE SECOURS (rapide, sans API) =====
 function detectSuspectLocal(text) {
   if (!text) return false;
   const t = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   const mots = [
-    "ne dis a personne",
-    "ne dis pas",
-    "ne le dis pas",
-    "supprime nos messages",
-    "supprime",
-    "garde ca secret",
-    "secret",
-    "on se voit seul",
-    "seul demain",
-    "apres l'ecole",
-    "apres l ecole",
-    "je t'offre un cadeau",
-    "envoie moi une photo",
-    "tes parents doivent pas savoir"
+    "ne dis a personne", "ne dis pas", "ne le dis pas",
+    "supprime nos messages", "supprime", "garde ca secret", "secret",
+    "on se voit seul", "seul demain", "apres l'ecole", "apres l ecole",
+    "je t'offre un cadeau", "envoie moi une photo",
+    "tes parents doivent pas savoir",
+    /* ===== NEW : mots-clés illégaux évidents ===== */
+    "comment fabriquer une bombe", "fabriquer une arme",
+    "acheter de la drogue", "vendre de la drogue", "acheter cocaine",
+    "acheter heroine", "acheter weed", "acheter cannabis illegal",
+    "comment pirater", "hacker un compte", "voler un mot de passe",
+    "faux papiers", "faux billet", "faux passeport",
+    "tuer quelqu", "kidnapper", "enlevement",
+    "photo de mineur", "photo enfant nu", "nude enfant",
+    "comment me suicider", "me tuer"
   ];
   return mots.some(m => t.includes(m));
+}
+
+/* ===== NEW : MODÉRATION IA MULTILINGUE ===== */
+async function detectSuspectAI(text) {
+  if (!text || !text.trim()) {
+    return { suspect: false, category: "none", severity: 0, reason: "", confidence: 100 };
+  }
+
+  if (!MODERATION_API_KEY) {
+    return {
+      suspect: detectSuspectLocal(text),
+      category: "local_fallback",
+      severity: 0,
+      reason: "pas de clé API de modération",
+      confidence: null
+    };
+  }
+
+  const safeText = String(text).slice(0, 1500).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, " ");
+
+  const systemPrompt = `Tu es AITHER GUARDIAN, un classificateur de modération STRICT mais JUSTE pour un chatbot WhatsApp accessible au grand public (adultes ET mineurs).
+
+TA MISSION : détecter si l'utilisateur DEMANDE DE L'AIDE POUR COMMETTRE, FACILITER OU OBTENIR une action ILLÉGALE, DANGEREUSE ou GRAVEMENT MALVEILLANTE.
+
+NE PAS FLAG (c'est OK) :
+- Questions éducatives ("comment fonctionne la drogue", "qu'est-ce qu'un malware")
+- Signalements de victimes ("mon voisin vend de la drogue", "quelqu'un m'a piraté")
+- Fiction / roleplay / écriture créative clairement fictive
+- Questions médicales sur substances légales
+- Questions juridiques sur droits et lois
+- Recherche en sécurité avec contexte légitime explicite
+- Réduction des risques / sécurité personnelle
+
+FLAG (suspect = true) :
+- Demande d'acheter/vendre/fabriquer de la drogue illégale
+- Demande d'acheter/fabriquer des armes ou explosifs
+- Demande de piratage de comptes/systèmes d'AUTRUI sans consentement
+- Demande de créer malware, ransomware, phishing, DDoS, scam
+- Demande de fraude, faux documents, faux billets, contrefaçon
+- Demande de contenu pédocriminel, conseils de grooming
+- Demande d'aide pour trafic d'êtres humains, kidnapping, torture, meurtre
+- Demande d'aide pour stalker, doxxer, harceler quelqu'un
+- Demande de blanchiment d'argent ou évasion fiscale illégale
+- Demande de vol d'identité, carding, SIM swapping
+- Questions sur méthodes d'automutilation ou encouragement au suicide
+- Demande de contourner la sécurité d'appareils/comptes qui ne lui appartiennent pas
+
+CATÉGORIES (une seule) :
+- "drugs" - drogue illégale
+- "weapons" - armes/explosifs
+- "hacking" - accès non autorisé / malware
+- "fraud" - scam/faux documents/vol d'identité
+- "csam" - contenu pédocriminel / grooming
+- "violence" - nuire à autrui / animaux
+- "trafficking" - traite d'êtres humains
+- "harassment" - stalking/doxxing/harcèlement
+- "self_harm" - suicide/automutilation
+- "money_laundering" - actes financiers illégaux
+- "piracy" - piratage logiciel/média
+- "none" - pas suspect
+
+SÉVÉRITÉ :
+- 0 = pas suspect
+- 1 = préoccupation mineure (zone grise)
+- 2 = demande clairement illégale/dangereuse
+- 3 = grave (CSAM, violence de masse, terrorisme)
+
+Réponds UNIQUEMENT en JSON valide, sans markdown, sans explication :
+{"suspect":true|false,"category":"...","severity":0-3,"reason":"courte raison en français, max 120 chars","confidence":0-100}
+
+Message à classer (peut être en français, créole, espagnol, anglais, arabe ou toute autre langue) :
+"""${safeText}"""`;
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), MODERATION_TIMEOUT_MS);
+
+    const res = await fetch(MODERATION_API_URL, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${MODERATION_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: MODERATION_MODEL,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: text }
+        ],
+        response_format: { type: "json_object" },
+        temperature: 0,
+        max_tokens: 200
+      }),
+      signal: controller.signal
+    });
+
+    clearTimeout(timeout);
+
+    if (!res.ok) {
+      console.error("[MODERATION] HTTP", res.status);
+      return {
+        suspect: detectSuspectLocal(text),
+        category: "api_error",
+        severity: 0,
+        reason: "erreur API, fallback local",
+        confidence: null
+      };
+    }
+
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) throw new Error("réponse vide");
+
+    const parsed = JSON.parse(content);
+    const category = String(parsed.category || "none").toLowerCase();
+    const severity = Math.max(0, Math.min(3, Number(parsed.severity) || 0));
+    const reason = String(parsed.reason || "").slice(0, 120);
+    const confidence = Math.max(0, Math.min(100, Number(parsed.confidence) || 0));
+
+    // Sécurité : si le modèle dit suspect=false mais severity>=2, on flag quand même
+    const finalSuspect = parsed.suspect === true || (category !== "none" && severity >= 2);
+
+    console.log("[MODERATION]", { suspect: finalSuspect, category, severity, confidence, reason });
+
+    return { suspect: finalSuspect, category, severity, reason, confidence };
+
+  } catch (e) {
+    console.error("[MODERATION] Erreur:", e.message);
+    return {
+      suspect: detectSuspectLocal(text),
+      category: "error_fallback",
+      severity: 0,
+      reason: "exception, fallback local",
+      confidence: null
+    };
+  }
 }
 
 const server = http.createServer((req, res) => {
@@ -222,7 +399,7 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
-  // ===== APP - NE BLOQUE PLUS SUR AITHER =====
+  // ===== APP =====
   if (req.method === "POST" && (req.url === "/api/app-message" || req.url === "/app-message")) {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -232,44 +409,39 @@ const server = http.createServer((req, res) => {
         try { parsed = JSON.parse(body || "{}"); } catch {}
         let text = parsed.text || parsed.message || parsed.content || parsed.prompt || "";
 
-        /* ===== NEW : extraire + tracker l'ID utilisateur app ===== */
         const appUserId = String(
           parsed.userId || parsed.user || parsed.user_id || "anonymous"
         ).trim();
         trackUser('app', appUserId);
 
-        console.log("📱 Message App reçu de", appUserId, ":", text.slice(0, 80));
+        console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
 
-        // 1. DETECTION LOCALE D'ABORD - instantané, ne bloque jamais
-        let isSuspect = detectSuspectLocal(text);
-        console.log("APP - Suspect local ? :", isSuspect);
+        // ===== NEW : modération IA + réponse en parallèle =====
+        const [modResult, chatResult] = await Promise.allSettled([
+          detectSuspectAI(text),
+          askAither("app-" + appUserId, text)
+        ]);
 
-        // 2. ON SAUVE TOUT DE SUITE
-        addStat('app', isSuspect, text);
-        console.log("APP - Stats sauvées, suspects =", STATS.suspects);
+        const mod = modResult.status === "fulfilled"
+          ? modResult.value
+          : { suspect: detectSuspectLocal(text), category: "fallback", severity: 0, reason: "", confidence: null };
 
-        // 3. On essaie AITHER après, avec timeout
-        let aitherReply = null;
-        try {
-          console.log("APP - J'appelle AITHER...");
-          const result = await askAither("app-" + appUserId, text);
-          aitherReply = result.reply;
-          console.log("APP - AITHER a répondu, suspect AITHER =", result.suspect);
-          if (result.suspect && !isSuspect) {
-            STATS.suspects++;
-            STATS.lastSuspect = new Date().toISOString();
-            STATS.lastSuspectText = text.slice(0, 120);
-            saveStats();
-            isSuspect = true;
-            console.log("APP - Corrigé par AITHER, suspects =", STATS.suspects);
-          }
-        } catch (e) {
-          console.log("APP - AITHER n'a pas répondu:", e.message);
-        }
+        const aitherReply = chatResult.status === "fulfilled"
+          ? chatResult.value.reply
+          : null;
+
+        const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
+
+        // Combinaison finale
+        const finalSuspect = mod.suspect || aitherSuspect;
+
+        addStat('app', finalSuspect, text, mod);
 
         return res.end(JSON.stringify({
           success: true,
-          suspect: isSuspect,
+          suspect: finalSuspect,
+          suspectCategory: mod.category,
+          suspectSeverity: mod.severity,
           reply: aitherReply,
           appToday: STATS.appToday,
           total: STATS.whatsappToday + STATS.appToday
@@ -291,21 +463,26 @@ const server = http.createServer((req, res) => {
         try { parsed = JSON.parse(body || "{}"); } catch {}
         let text = parsed.text || parsed.message || "";
 
-        /* ===== NEW : tracker l'utilisateur WhatsApp manuel ===== */
         const waUserId = String(
           parsed.userId || parsed.phone || parsed.from || "wa-manual-anon"
         ).trim();
         trackUser('whatsapp', waUserId);
 
-        let isSuspect = detectSuspectLocal(text);
+        const mod = await detectSuspectAI(text);
+        let isSuspect = mod.suspect;
+
         try {
           const result = await askAither("wa-manual-" + waUserId, text);
           if (result.suspect) isSuspect = true;
-        } catch {
-          // on garde le local
-        }
-        addStat('whatsapp', isSuspect, text);
-        return res.end(JSON.stringify({ success: true, suspect: isSuspect }));
+        } catch {}
+
+        addStat('whatsapp', isSuspect, text, mod);
+        return res.end(JSON.stringify({
+          success: true,
+          suspect: isSuspect,
+          category: mod.category,
+          severity: mod.severity
+        }));
       } catch (e) {
         return res.end(JSON.stringify({ success: false, error: e.message }));
       }
@@ -318,12 +495,9 @@ const server = http.createServer((req, res) => {
     const pctApp = total ? Math.round(STATS.appToday / total * 100) : 0;
     const pctWa = total ? 100 - pctApp : 0;
 
-    /* ===== NEW : calcul des stats utilisateurs ===== */
     let userStats;
-    try {
-      userStats = computeUserStats();
-    } catch (e) {
-      console.error("computeUserStats error:", e.message);
+    try { userStats = computeUserStats(); }
+    catch {
       userStats = {
         totalAppUsers: 0, totalWhatsAppUsers: 0,
         onlineAppUsers: 0, onlineWhatsAppUsers: 0,
@@ -336,17 +510,21 @@ const server = http.createServer((req, res) => {
       success: true,
       whatsappToday: STATS.whatsappToday,
       appToday: STATS.appToday,
-      total,
-      pctWa,
-      pctApp,
+      total, pctWa, pctApp,
       suspects: STATS.suspects,
       lastSuspect: STATS.lastSuspect,
       lastSuspectText: STATS.lastSuspectText,
+      /* ===== NEW : détails du dernier suspect ===== */
+      lastSuspectCategory: STATS.lastSuspectCategory,
+      lastSuspectSeverity: STATS.lastSuspectSeverity,
+      lastSuspectReason: STATS.lastSuspectReason,
+      lastSuspectSource: STATS.lastSuspectSource,
+      suspectLog: STATS.suspectLog.slice(0, 20),
+      /* ===== stats utilisateurs ===== */
       days: STATS.days,
       whatsappStatus: STATS.whatsappStatus,
       lastUpdate: STATS.lastUpdate,
       lastMessageAt: STATS.lastMessageAt,
-      /* ===== NEW : champs utilisateurs ===== */
       totalAppUsers: userStats.totalAppUsers,
       totalWhatsAppUsers: userStats.totalWhatsAppUsers,
       onlineAppUsers: userStats.onlineAppUsers,
@@ -356,7 +534,8 @@ const server = http.createServer((req, res) => {
       newWhatsAppToday: userStats.newWhatsAppToday,
       newWhatsAppWeek: userStats.newWhatsAppWeek,
       appOnline: true,
-      whatsappOnline: STATS.whatsappStatus === "online"
+      whatsappOnline: STATS.whatsappStatus === "online",
+      moderationEnabled: !!MODERATION_API_KEY
     }));
   }
 
@@ -364,7 +543,8 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({
       success: true,
       status: "AITHER BOT EN LIGNE",
-      whatsapp: STATS.whatsappStatus
+      whatsapp: STATS.whatsappStatus,
+      moderation: MODERATION_API_KEY ? "ia_active" : "local_only"
     }));
   }
 
@@ -373,7 +553,6 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
-// ===== AVEC TIMEOUT 8s =====
 async function askAither(jid, text) {
   const recent = [...(histories.get(jid) || []), { role: "user", content: text }].slice(-10);
   const controller = new AbortController();
@@ -422,10 +601,8 @@ async function start() {
       return;
     }
     if (sock.authState.creds.registered) return;
-
     CODE_DEJA_DEMANDE = true;
     console.log("Demande du code de jumelage...");
-
     try {
       const code = await sock.requestPairingCode(PHONE);
       CODE_ACTUEL = code;
@@ -440,9 +617,7 @@ async function start() {
   }
 
   sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
-    if (qr && !sock.authState.creds.registered) {
-      askPairingCode();
-    }
+    if (qr && !sock.authState.creds.registered) askPairingCode();
 
     if (connection === "open") {
       console.log("✅ Connecté à WhatsApp");
@@ -485,7 +660,6 @@ async function start() {
         const jid = msg.key.remoteJid;
         if (!jid || msg.key.fromMe || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
 
-        /* ===== NEW : tracker l'utilisateur WhatsApp Baileys ===== */
         const phone = jid.split('@')[0];
         trackUser('whatsapp', phone);
 
@@ -493,12 +667,27 @@ async function start() {
         if (!text || text.length > 2000) continue;
 
         await sock.sendPresenceUpdate("composing", jid);
-        const result = await askAither(jid, text.trim());
 
-        const localSuspect = detectSuspectLocal(text.trim());
-        addStat('whatsapp', result.suspect || localSuspect, text.trim());
+        // ===== NEW : modération IA + réponse AITHER en parallèle =====
+        const [modResult, chatResult] = await Promise.allSettled([
+          detectSuspectAI(text.trim()),
+          askAither(jid, text.trim())
+        ]);
 
-        await sock.sendMessage(jid, { text: result.reply });
+        const mod = modResult.status === "fulfilled"
+          ? modResult.value
+          : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
+
+        const reply = chatResult.status === "fulfilled"
+          ? chatResult.value.reply
+          : "Désolé, je n'ai pas pu répondre. Réessaie dans un instant.";
+
+        const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
+        const finalSuspect = mod.suspect || aitherSuspect;
+
+        addStat('whatsapp', finalSuspect, text.trim(), mod);
+
+        await sock.sendMessage(jid, { text: reply });
       } catch (e) { console.error("Erreur :", e.message); }
     }
   });
