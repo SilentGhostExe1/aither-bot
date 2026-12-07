@@ -52,8 +52,28 @@ let RETRY_COUNT = 0;
 
 const histories = new Map();
 
+/* ===== NEW : CONSTANTES POUR LES STATS UTILISATEURS ===== */
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;          // "en ligne" = actif dans les 5 dernières minutes
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;   // fenêtre "cette semaine" = 7 derniers jours
+
 // ===== STATS PERSISTANTES =====
-let STATS = { whatsappToday: 0, appToday: 0, totalMessages: 0, suspects: 0, lastSuspect: null, lastSuspectText: null, days: {}, lastUpdate: null, whatsappStatus: "offline", lastMessageAt: null };
+let STATS = {
+  whatsappToday: 0,
+  appToday: 0,
+  totalMessages: 0,
+  suspects: 0,
+  lastSuspect: null,
+  lastSuspectText: null,
+  days: {},
+  lastUpdate: null,
+  whatsappStatus: "offline",
+  lastMessageAt: null,
+  /* ===== NEW : suivi des utilisateurs ===== */
+  users: {
+    app: {},        // { userId: { firstSeen, lastSeen, msgCount } }
+    whatsapp: {}    // { phone:    { firstSeen, lastSeen, msgCount } }
+  }
+};
 
 function saveStats() {
   try {
@@ -67,7 +87,20 @@ function loadStats() {
     if (fs.existsSync(FINAL_STATS_FILE)) {
       const loaded = JSON.parse(fs.readFileSync(FINAL_STATS_FILE, "utf8"));
       STATS = { ...STATS, ...loaded };
-      console.log("📊 Stats restaurées depuis", FINAL_STATS_FILE, "total:", STATS.totalMessages);
+
+      /* ===== NEW : garantir que STATS.users existe (rétro-compat) ===== */
+      if (!STATS.users || typeof STATS.users !== "object") {
+        STATS.users = { app: {}, whatsapp: {} };
+      } else {
+        if (!STATS.users.app || typeof STATS.users.app !== "object") STATS.users.app = {};
+        if (!STATS.users.whatsapp || typeof STATS.users.whatsapp !== "object") STATS.users.whatsapp = {};
+      }
+
+      console.log("📊 Stats restaurées depuis", FINAL_STATS_FILE,
+        "| total messages:", STATS.totalMessages,
+        "| users app:", Object.keys(STATS.users.app).length,
+        "| users WA:", Object.keys(STATS.users.whatsapp).length);
+
       const today = getTodayKey();
       if (STATS.days[today]) {
         STATS.whatsappToday = STATS.days[today].wa || 0;
@@ -82,6 +115,7 @@ function loadStats() {
 loadStats();
 
 function getTodayKey() { return new Date().toISOString().split('T')[0]; }
+
 function addStat(source, isSuspect, text) {
   const today = getTodayKey();
   if (!STATS.days[today]) STATS.days[today] = { wa: 0, app: 0, total: 0 };
@@ -91,6 +125,67 @@ function addStat(source, isSuspect, text) {
   if (isSuspect) { STATS.suspects++; STATS.lastSuspect = new Date().toISOString(); STATS.lastSuspectText = text ? text.slice(0, 120) : null; }
   STATS.whatsappToday = STATS.days[today].wa; STATS.appToday = STATS.days[today].app;
   saveStats();
+}
+
+/* ===== NEW : TRACKING UTILISATEURS ===== */
+function trackUser(source, userId) {
+  if (!userId) return;
+  if (!STATS.users) STATS.users = { app: {}, whatsapp: {} };
+  const bucket = source === 'app' ? STATS.users.app : STATS.users.whatsapp;
+  const key = String(userId).trim();
+  if (!key) return;
+  const now = new Date().toISOString();
+  if (!bucket[key]) {
+    bucket[key] = { firstSeen: now, lastSeen: now, msgCount: 1 };
+  } else {
+    bucket[key].lastSeen = now;
+    bucket[key].msgCount = (bucket[key].msgCount || 0) + 1;
+  }
+  saveStats();
+}
+
+/* ===== NEW : CALCUL DES AGRÉGATS UTILISATEURS ===== */
+function computeUserStats() {
+  const now = Date.now();
+  const todayKey = getTodayKey();
+  const appUsers = STATS.users?.app || {};
+  const waUsers = STATS.users?.whatsapp || {};
+
+  let onlineApp = 0, onlineWa = 0;
+  let newAppToday = 0, newAppWeek = 0;
+  let newWaToday = 0, newWaWeek = 0;
+
+  for (const u of Object.values(appUsers)) {
+    if (!u || !u.lastSeen) continue;
+    const last = new Date(u.lastSeen).getTime();
+    const first = new Date(u.firstSeen).getTime();
+    if (Number.isFinite(last) && (now - last) < ONLINE_WINDOW_MS) onlineApp++;
+
+    const firstKey = String(u.firstSeen || "").slice(0, 10);
+    if (firstKey === todayKey) newAppToday++;
+    if (Number.isFinite(first) && (now - first) < SEVEN_DAYS_MS) newAppWeek++;
+  }
+
+  for (const u of Object.values(waUsers)) {
+    if (!u || !u.lastSeen) continue;
+    const last = new Date(u.lastSeen).getTime();
+    const first = new Date(u.firstSeen).getTime();
+    if (Number.isFinite(last) && (now - last) < ONLINE_WINDOW_MS) onlineWa++;
+
+    const firstKey = String(u.firstSeen || "").slice(0, 10);
+    if (firstKey === todayKey) newWaToday++;
+    if (Number.isFinite(first) && (now - first) < SEVEN_DAYS_MS) newWaWeek++;
+  }
+
+  return {
+    totalAppUsers: Object.keys(appUsers).length,
+    totalWhatsAppUsers: Object.keys(waUsers).length,
+    onlineAppUsers: onlineApp,
+    onlineWhatsAppUsers: onlineWa,
+    newAppToday, newAppWeek,
+    newWhatsAppToday: newWaToday,
+    newWhatsAppWeek: newWaWeek
+  };
 }
 
 // ===== DETECTION LOCALE DE SECOURS =====
@@ -127,7 +222,7 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
-  // ===== CORRIGÉ : APP - NE BLOQUE PLUS SUR AITHER =====
+  // ===== APP - NE BLOQUE PLUS SUR AITHER =====
   if (req.method === "POST" && (req.url === "/api/app-message" || req.url === "/app-message")) {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -136,7 +231,14 @@ const server = http.createServer((req, res) => {
         let parsed = {};
         try { parsed = JSON.parse(body || "{}"); } catch {}
         let text = parsed.text || parsed.message || parsed.content || parsed.prompt || "";
-        console.log("📱 Message App reçu:", text.slice(0, 80));
+
+        /* ===== NEW : extraire + tracker l'ID utilisateur app ===== */
+        const appUserId = String(
+          parsed.userId || parsed.user || parsed.user_id || "anonymous"
+        ).trim();
+        trackUser('app', appUserId);
+
+        console.log("📱 Message App reçu de", appUserId, ":", text.slice(0, 80));
 
         // 1. DETECTION LOCALE D'ABORD - instantané, ne bloque jamais
         let isSuspect = detectSuspectLocal(text);
@@ -150,7 +252,7 @@ const server = http.createServer((req, res) => {
         let aitherReply = null;
         try {
           console.log("APP - J'appelle AITHER...");
-          const result = await askAither("app-" + (parsed.userId || parsed.user || "user"), text);
+          const result = await askAither("app-" + appUserId, text);
           aitherReply = result.reply;
           console.log("APP - AITHER a répondu, suspect AITHER =", result.suspect);
           if (result.suspect && !isSuspect) {
@@ -165,7 +267,13 @@ const server = http.createServer((req, res) => {
           console.log("APP - AITHER n'a pas répondu:", e.message);
         }
 
-        return res.end(JSON.stringify({ success: true, suspect: isSuspect, reply: aitherReply, appToday: STATS.appToday, total: STATS.whatsappToday + STATS.appToday }));
+        return res.end(JSON.stringify({
+          success: true,
+          suspect: isSuspect,
+          reply: aitherReply,
+          appToday: STATS.appToday,
+          total: STATS.whatsappToday + STATS.appToday
+        }));
       } catch (e) {
         return res.end(JSON.stringify({ success: false, error: e.message }));
       }
@@ -173,7 +281,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // ===== CORRIGÉ : WHATSAPP MANUEL AUSSI =====
+  // ===== WHATSAPP MANUEL =====
   if (req.method === "POST" && req.url === "/api/whatsapp-message") {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -182,9 +290,16 @@ const server = http.createServer((req, res) => {
         let parsed = {};
         try { parsed = JSON.parse(body || "{}"); } catch {}
         let text = parsed.text || parsed.message || "";
+
+        /* ===== NEW : tracker l'utilisateur WhatsApp manuel ===== */
+        const waUserId = String(
+          parsed.userId || parsed.phone || parsed.from || "wa-manual-anon"
+        ).trim();
+        trackUser('whatsapp', waUserId);
+
         let isSuspect = detectSuspectLocal(text);
         try {
-          const result = await askAither("wa-manual-" + (parsed.userId || "user"), text);
+          const result = await askAither("wa-manual-" + waUserId, text);
           if (result.suspect) isSuspect = true;
         } catch {
           // on garde le local
@@ -202,20 +317,74 @@ const server = http.createServer((req, res) => {
     const total = STATS.whatsappToday + STATS.appToday;
     const pctApp = total ? Math.round(STATS.appToday / total * 100) : 0;
     const pctWa = total ? 100 - pctApp : 0;
-    return res.end(JSON.stringify({ success: true, whatsappToday: STATS.whatsappToday, appToday: STATS.appToday, total, pctWa, pctApp, suspects: STATS.suspects, lastSuspect: STATS.lastSuspect, lastSuspectText: STATS.lastSuspectText, days: STATS.days, whatsappStatus: STATS.whatsappStatus, lastUpdate: STATS.lastUpdate, lastMessageAt: STATS.lastMessageAt }));
+
+    /* ===== NEW : calcul des stats utilisateurs ===== */
+    let userStats;
+    try {
+      userStats = computeUserStats();
+    } catch (e) {
+      console.error("computeUserStats error:", e.message);
+      userStats = {
+        totalAppUsers: 0, totalWhatsAppUsers: 0,
+        onlineAppUsers: 0, onlineWhatsAppUsers: 0,
+        newAppToday: 0, newAppWeek: 0,
+        newWhatsAppToday: 0, newWhatsAppWeek: 0
+      };
+    }
+
+    return res.end(JSON.stringify({
+      success: true,
+      whatsappToday: STATS.whatsappToday,
+      appToday: STATS.appToday,
+      total,
+      pctWa,
+      pctApp,
+      suspects: STATS.suspects,
+      lastSuspect: STATS.lastSuspect,
+      lastSuspectText: STATS.lastSuspectText,
+      days: STATS.days,
+      whatsappStatus: STATS.whatsappStatus,
+      lastUpdate: STATS.lastUpdate,
+      lastMessageAt: STATS.lastMessageAt,
+      /* ===== NEW : champs utilisateurs ===== */
+      totalAppUsers: userStats.totalAppUsers,
+      totalWhatsAppUsers: userStats.totalWhatsAppUsers,
+      onlineAppUsers: userStats.onlineAppUsers,
+      onlineWhatsAppUsers: userStats.onlineWhatsAppUsers,
+      newAppToday: userStats.newAppToday,
+      newAppWeek: userStats.newAppWeek,
+      newWhatsAppToday: userStats.newWhatsAppToday,
+      newWhatsAppWeek: userStats.newWhatsAppWeek,
+      appOnline: true,
+      whatsappOnline: STATS.whatsappStatus === "online"
+    }));
   }
-  if (req.url === "/" || req.url === "/health") return res.end(JSON.stringify({ success: true, status: "AITHER BOT EN LIGNE", whatsapp: STATS.whatsappStatus }));
-  res.statusCode = 404; res.end(JSON.stringify({ success: false }));
+
+  if (req.url === "/" || req.url === "/health") {
+    return res.end(JSON.stringify({
+      success: true,
+      status: "AITHER BOT EN LIGNE",
+      whatsapp: STATS.whatsappStatus
+    }));
+  }
+
+  res.statusCode = 404;
+  res.end(JSON.stringify({ success: false }));
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
-// ===== CORRIGÉ : AVEC TIMEOUT 8s =====
+// ===== AVEC TIMEOUT 8s =====
 async function askAither(jid, text) {
   const recent = [...(histories.get(jid) || []), { role: "user", content: text }].slice(-10);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await fetch(AITHER_URL, { method: "POST", headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET }, body: JSON.stringify({ messages: recent }), signal: controller.signal });
+    const response = await fetch(AITHER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET },
+      body: JSON.stringify({ messages: recent }),
+      signal: controller.signal
+    });
     if (!response.ok) throw new Error("AITHER " + response.status);
     const data = await response.json();
     const reply = data?.reply?.trim();
@@ -229,16 +398,22 @@ async function askAither(jid, text) {
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(FINAL_AUTH_DIR);
-  // Version actuelle de WhatsApp Web (évite l'erreur 405 « version refusée »)
+
   let version;
   try {
     const web = await fetchLatestWaWebVersion();
     version = web.version;
-    console.log("Version WhatsApp Web :", version.join("."), web.isLatest ? "(à jour)" : "(version par défaut, vérification impossible)");
+    console.log("Version WhatsApp Web :", version.join("."), web.isLatest ? "(à jour)" : "(version par défaut)");
   } catch (e) {
     console.log("Version WhatsApp introuvable, version par défaut utilisée :", e.message);
   }
-  const sock = makeWASocket({ auth: state, ...(version ? { version } : {}), logger: pino({ level: "silent" }), browser: Browsers.ubuntu("Chrome") });
+
+  const sock = makeWASocket({
+    auth: state,
+    ...(version ? { version } : {}),
+    logger: pino({ level: "silent" }),
+    browser: Browsers.ubuntu("Chrome")
+  });
   sock.ev.on("creds.update", saveCreds);
 
   async function askPairingCode() {
@@ -260,12 +435,11 @@ async function start() {
       console.log("========================================");
     } catch (e) {
       console.error("Erreur code :", e.message);
-      CODE_DEJA_DEMANDE = false; // permet une nouvelle demande au prochain qr
+      CODE_DEJA_DEMANDE = false;
     }
   }
 
   sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
-    // L'événement qr signifie que le socket est prêt : c'est le bon moment pour demander le code
     if (qr && !sock.authState.creds.registered) {
       askPairingCode();
     }
@@ -281,6 +455,7 @@ async function start() {
       saveStats();
       const status = lastDisconnect?.error?.output?.statusCode;
       console.log("Connexion fermée, code:", status);
+
       if (status === DisconnectReason.loggedOut) {
         console.log("Déconnecté, j'efface auth...");
         try { fs.rmSync(FINAL_AUTH_DIR, { recursive: true, force: true }); } catch {}
@@ -290,8 +465,6 @@ async function start() {
         return;
       }
       if (!sock.authState.creds.registered) {
-        // Pas encore lié : on réessaie lentement (10, 20, 30... jusqu'à 60 min)
-        // pour ne pas être bloqué par WhatsApp.
         RETRY_COUNT++;
         const delayMin = Math.min(10 * RETRY_COUNT, 60);
         console.log("Pas encore lié. Nouvelle tentative dans " + delayMin + " min.");
@@ -311,13 +484,20 @@ async function start() {
       try {
         const jid = msg.key.remoteJid;
         if (!jid || msg.key.fromMe || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
+
+        /* ===== NEW : tracker l'utilisateur WhatsApp Baileys ===== */
+        const phone = jid.split('@')[0];
+        trackUser('whatsapp', phone);
+
         const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text;
         if (!text || text.length > 2000) continue;
+
         await sock.sendPresenceUpdate("composing", jid);
         const result = await askAither(jid, text.trim());
-        // Sécurité : si AITHER dit non mais local dit oui, on compte quand même
+
         const localSuspect = detectSuspectLocal(text.trim());
         addStat('whatsapp', result.suspect || localSuspect, text.trim());
+
         await sock.sendMessage(jid, { text: result.reply });
       } catch (e) { console.error("Erreur :", e.message); }
     }
