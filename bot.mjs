@@ -486,7 +486,7 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
-// ===== OMNI : ENVOI TEXTE + MEDIA + RECUP IMAGE =====
+// ===== OMNI : ENVOI TEXTE + MEDIA + RECUP IMAGE + LEGENDE BRANDING =====
 async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
   const recent = [...(histories.get(jid) || []), { role: "user", content: text }].slice(-10);
   const controller = new AbortController();
@@ -512,7 +512,7 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
     const reply = data?.reply?.trim();
     if (!reply) throw new Error("Réponse vide");
     histories.set(jid, [...recent, { role: "assistant", content: reply }]);
-    return { reply, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null };
+    return { reply, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally {
     clearTimeout(timeout);
   }
@@ -665,25 +665,26 @@ async function start() {
           ? chatResult.value.reply
           : "Désolé, je n'ai pas pu répondre. Réessaie dans un instant.";
         const imageUrl = chatResult.status === "fulfilled" ? chatResult.value.imageUrl : null;
+        const imageCaption = chatResult.status === "fulfilled" ? (chatResult.value.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence") : "Création IA • NEXORA OMNI V1 | AITHER Intelligence";
         const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
         const finalSuspect = mod.suspect || aitherSuspect;
         addStat('whatsapp', finalSuspect, text.trim(), mod);
 
-        // 1. Envoie le texte
+        // 1. Envoie le texte - dans la langue de l'utilisateur, comme avant
         await sock.sendMessage(jid, { text: reply });
 
-        // 2. Envoie l'IMAGE si OMNI en a généré une
+        // 2. Envoie l'IMAGE si OMNI en a généré une - légende = branding fixe, jamais traduit
         if (imageUrl) {
-          console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100));
+          console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100), "| caption:", imageCaption);
           await new Promise(r => setTimeout(r, 1000));
           try {
             if (imageUrl.startsWith("http")) {
-              await sock.sendMessage(jid, { image: { url: imageUrl }, caption: "Voilà ton image 🎨" });
+              await sock.sendMessage(jid, { image: { url: imageUrl }, caption: imageCaption });
               console.log("✅ Image envoyée");
             } else if (imageUrl.startsWith("data:image")) {
               const base64 = imageUrl.split(",")[1];
               const buf = Buffer.from(base64, "base64");
-              await sock.sendMessage(jid, { image: buf, caption: "Voilà ton image 🎨" });
+              await sock.sendMessage(jid, { image: buf, caption: imageCaption });
               console.log("✅ Image base64 envoyée");
             }
           } catch (e) {
