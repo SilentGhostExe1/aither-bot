@@ -398,7 +398,6 @@ const server = http.createServer((req, res) => {
         const appUserId = String(parsed.userId || parsed.user || parsed.user_id || "anonymous").trim();
         trackUser('app', appUserId);
         console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
-        console.log("[WA] Message reçu de", jid, "| len:", text.length);
         const [modResult, chatResult] = await Promise.allSettled([
           detectSuspectAI(text),
           askAither("app-" + appUserId, text)
@@ -712,6 +711,7 @@ async function start() {
         }
 
         if (!text || text.length > 4000) continue;
+        console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length);
         await sock.sendPresenceUpdate("composing", jid);
         const [modResult, chatResult] = await Promise.allSettled([
           detectSuspectAI(text.trim()),
@@ -736,7 +736,7 @@ async function start() {
 
         try {
           const sent = await sock.sendMessage(jid, { text: reply });
-          console.log("[WA] sendMessage OK, id:", sent?.key?.id);
+          console.log("[WA] sendMessage OK vers", jid, "id:", sent?.key?.id, "status:", sent?.status);
         } catch (e) {
           console.error("[WA] sendMessage ÉCHEC:", e.message);
           throw e;
