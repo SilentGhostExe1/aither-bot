@@ -398,6 +398,7 @@ const server = http.createServer((req, res) => {
         const appUserId = String(parsed.userId || parsed.user || parsed.user_id || "anonymous").trim();
         trackUser('app', appUserId);
         console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
+        console.log("[WA] Message reçu de", jid, "| len:", text.length);
         const [modResult, chatResult] = await Promise.allSettled([
           detectSuspectAI(text),
           askAither("app-" + appUserId, text)
@@ -725,6 +726,7 @@ async function start() {
           addStat('whatsapp', mod.suspect || false, text.trim(), mod);
           continue;
         }
+        console.log("[WA] Réponse Vercel OK, len:", chatResult.value.reply?.length);
         const reply = chatResult.value.reply;
         const imageUrl = chatResult.value.imageUrl;
         const imageCaption = chatResult.value.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence";
@@ -732,7 +734,13 @@ async function start() {
         const finalSuspect = mod.suspect || aitherSuspect;
         addStat('whatsapp', finalSuspect, text.trim(), mod);
 
-        await sock.sendMessage(jid, { text: reply });
+        try {
+          const sent = await sock.sendMessage(jid, { text: reply });
+          console.log("[WA] sendMessage OK, id:", sent?.key?.id);
+        } catch (e) {
+          console.error("[WA] sendMessage ÉCHEC:", e.message);
+          throw e;
+        }
 
         if (imageUrl) {
           console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100), "| caption:", imageCaption);
@@ -756,7 +764,7 @@ async function start() {
             }
           }
         }
-      } catch (e) { console.error("Erreur :", e.message); }
+      } catch (e) { console.error("Erreur :", e.message, e.stack); }
     }
   });
 }
