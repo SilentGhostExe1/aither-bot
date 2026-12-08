@@ -676,6 +676,8 @@ async function start() {
       try {
         const jid = msg.key.remoteJid;
         if (!jid || msg.key.fromMe || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
+        const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
+        const replyJid = jid.endsWith("@lid") && altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
         const phone = jid.split('@')[0];
         trackUser('whatsapp', phone);
         const m = msg.message;
@@ -712,7 +714,7 @@ async function start() {
 
         if (!text || text.length > 4000) continue;
         console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length);
-        await sock.sendPresenceUpdate("composing", jid);
+        await sock.sendPresenceUpdate("composing", replyJid);
         const [modResult, chatResult] = await Promise.allSettled([
           detectSuspectAI(text.trim()),
           askAither(jid, text.trim(), mediaBuffer, mediaType)
@@ -735,8 +737,8 @@ async function start() {
         addStat('whatsapp', finalSuspect, text.trim(), mod);
 
         try {
-          const sent = await sock.sendMessage(jid, { text: reply });
-          console.log("[WA] sendMessage OK vers", jid, "id:", sent?.key?.id, "status:", sent?.status);
+          const sent = await sock.sendMessage(replyJid, { text: reply });
+          console.log("[WA] sendMessage OK vers", replyJid, "id:", sent?.key?.id, "status:", sent?.status);
         } catch (e) {
           console.error("[WA] sendMessage ÉCHEC:", e.message);
           throw e;
@@ -747,20 +749,20 @@ async function start() {
           await new Promise(r => setTimeout(r, 1000));
           try {
             if (imageUrl.startsWith("http")) {
-              await sock.sendMessage(jid, { image: { url: imageUrl }, caption: imageCaption });
+              await sock.sendMessage(replyJid, { image: { url: imageUrl }, caption: imageCaption });
               console.log("✅ Image envoyée");
             } else if (imageUrl.startsWith("data:image")) {
               const base64 = imageUrl.split(",")[1];
               const buf = Buffer.from(base64, "base64");
-              await sock.sendMessage(jid, { image: buf, caption: imageCaption });
+              await sock.sendMessage(replyJid, { image: buf, caption: imageCaption });
               console.log("✅ Image base64 envoyée");
             }
           } catch (e) {
             console.error("❌ Erreur envoi image:", e.message);
             if (imageUrl.startsWith("http")) {
-              await sock.sendMessage(jid, { text: `🖼️ Voici ton image, clique dessus :\n${imageUrl}` });
+              await sock.sendMessage(replyJid, { text: `🖼️ Voici ton image, clique dessus :\n${imageUrl}` });
             } else {
-              await sock.sendMessage(jid, { text: `Désolé, l'image n'a pas pu s'envoyer. Réessaie.` });
+              await sock.sendMessage(replyJid, { text: `Désolé, l'image n'a pas pu s'envoyer. Réessaie.` });
             }
           }
         }
