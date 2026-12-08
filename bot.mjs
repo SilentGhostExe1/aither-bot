@@ -320,7 +320,8 @@ Message à classer (peut être en français, créole, espagnol, anglais, arabe o
     });
     clearTimeout(timeout);
     if (!res.ok) {
-      console.error("[MODERATION] HTTP", res.status);
+      const errBody = await res.text().catch(() => "");
+      console.error("[MODERATION] HTTP", res.status, "| url:", MODERATION_API_URL, "| model:", MODERATION_MODEL, "|", errBody.slice(0, 300));
       return {
         suspect: detectSuspectLocal(text),
         category: "api_error",
