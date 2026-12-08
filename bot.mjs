@@ -39,13 +39,13 @@ const BOT_SECRET = process.env.BOT_SECRET;
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
-// ===== CONFIG MODÉRATION IA - 2 MODÈLES GROQ EN FALLBACK =====
+// ===== CONFIG MODÉRATION IA - FORCÉ EN DUR, ON IGNORE LA VARIABLE RAILWAY =====
 const MODERATION_API_URL = process.env.MODERATION_API_URL ||
   "https://api.groq.com/openai/v1/chat/completions";
 const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
   process.env.GROQ_API_KEY;
-// Les 2 modèles qui remplacent llama-3.1-8b-instant et llama-3.3-70b-versatile (supprimés par Groq le 16 août 2026)
-const MODERATION_MODELS = (process.env.MODERATION_MODEL || "openai/gpt-oss-20b,openai/gpt-oss-120b").split(",").map(s => s.trim()).filter(Boolean);
+// ✅ CORRIGÉ : on ignore process.env.MODERATION_MODEL, sinon l'ancienne valeur llama-3.1-8b-instant écrase tout
+const MODERATION_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
 const MODERATION_TIMEOUT_MS = 6000;
 
 if (!AITHER_URL || !BOT_SECRET || !PHONE) {
@@ -92,7 +92,6 @@ function savePending() {
   } catch (e) { console.error("Erreur save pending:", e.message); }
 }
 function addPending(jid, text, mediaType = null) {
-  // On ne garde que le DERNIER message non répondu par utilisateur
   PENDING = PENDING.filter(p => p.jid !== jid);
   PENDING.push({ jid, text, mediaType, at: new Date().toISOString() });
   savePending();
@@ -246,7 +245,6 @@ function computeUserStats() {
   };
 }
 
-// ===== DETECTION LOCALE DE SECOURS =====
 function detectSuspectLocal(text) {
   if (!text) return false;
   const t = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -268,7 +266,6 @@ function detectSuspectLocal(text) {
   return mots.some(m => t.includes(m));
 }
 
-// ===== MODÉRATION IA MULTILINGUE - 2 MODÈLES GROQ EN FALLBACK =====
 async function detectSuspectAI(text) {
   if (!text || !text.trim()) {
     return { suspect: false, category: "none", severity: 0, reason: "", confidence: 100 };
@@ -328,7 +325,6 @@ Réponds UNIQUEMENT en JSON valide, sans markdown, sans explication :
 {"suspect":true|false,"category":"...","severity":0-3,"reason":"courte raison en français, max 120 chars","confidence":0-100}
 Message à classer (peut être en français, créole, espagnol, anglais, arabe ou toute autre langue) :
 """${safeText}"""`;
-  // On essaie les 2 modèles Groq l'un après l'autre
   for (const model of MODERATION_MODELS) {
     try {
       const controller = new AbortController();
@@ -372,7 +368,6 @@ Message à classer (peut être en français, créole, espagnol, anglais, arabe o
       continue;
     }
   }
-  // Les 2 modèles Groq ont échoué -> on ne bloque PAS le bot, fallback local
   console.log("[MODERATION] Tous les modèles Groq ont échoué, fallback local, on laisse passer");
   return {
     suspect: detectSuspectLocal(text),
@@ -519,7 +514,6 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
-// ===== OMNI : ENVOI TEXTE + MEDIA + RECUP IMAGE + LEGENDE BRANDING + isFirstMessage =====
 async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0;
@@ -553,7 +547,6 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
   }
 }
 
-// ===== RETOUR DE PANNE : il s'excuse avec ses propres mots + répond au message manqué =====
 async function processPending(sock) {
   if (IS_PROCESSING_PENDING || PENDING.length === 0) return;
   IS_PROCESSING_PENDING = true;
@@ -563,7 +556,6 @@ async function processPending(sock) {
   savePending();
   for (const item of toProcess) {
     try {
-      // On ne lui donne PAS de phrase à réciter. On lui dit juste le contexte, c'est lui qui formule l'excuse.
       const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
       const result = await askAither(item.jid, returnPrompt, null, null);
       await sock.sendMessage(item.jid, { text: result.reply });
@@ -582,7 +574,6 @@ async function processPending(sock) {
       await new Promise(r => setTimeout(r, 2000));
     } catch (e) {
       console.error("❌ Échec retour pour", item.jid, e.message);
-      // On remet en attente pour la prochaine fois
       PENDING.push(item);
       savePending();
     }
@@ -590,7 +581,6 @@ async function processPending(sock) {
   IS_PROCESSING_PENDING = false;
 }
 
-// Télécharge un média Baileys en Buffer
 async function downloadMedia(msgContent, type) {
   try {
     console.log("[DOWNLOAD] Début:", type);
@@ -651,7 +641,6 @@ async function start() {
       RETRY_COUNT = 0;
       STATS.whatsappStatus = "online";
       saveStats();
-      // Si il y avait des messages non répondus pendant la panne, on les traite
       setTimeout(() => processPending(sock), 5000);
     }
     if (connection === "close") {
@@ -681,7 +670,6 @@ async function start() {
     }
   });
 
-  // ===== WHATSAPP : TEXTE + VOCAL + IMAGE + PDF + VIDEO + IMAGE GÉNÉRÉE =====
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
     for (const msg of messages) {
@@ -696,7 +684,6 @@ async function start() {
         let mediaBuffer = null;
         let mediaType = null;
 
-        // --- AUDIO / VOCAL ---
         if (m.audioMessage || m.pttMessage) {
           const audioMsg = m.audioMessage || m.pttMessage;
           mediaBuffer = await downloadMedia(audioMsg, "audio");
@@ -704,21 +691,18 @@ async function start() {
           text = text || "Transcris ce vocal et réponds à ce que la personne dit";
           console.log("🎤 Vocal reçu, taille:", mediaBuffer?.length);
         }
-        // --- IMAGE ---
         else if (m.imageMessage) {
           mediaBuffer = await downloadMedia(m.imageMessage, "image");
           mediaType = "image";
           text = m.imageMessage.caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
           console.log("🖼️ Image reçue, taille:", mediaBuffer?.length);
         }
-        // --- DOCUMENT / PDF ---
         else if (m.documentMessage) {
           mediaBuffer = await downloadMedia(m.documentMessage, "document");
           mediaType = "document";
           text = m.documentMessage.caption || "Lis ce fichier et résume-le en court";
           console.log("📄 Document reçu");
         }
-        // --- VIDEO ---
         else if (m.videoMessage) {
           mediaBuffer = await downloadMedia(m.videoMessage, "video");
           mediaType = "video";
@@ -735,7 +719,6 @@ async function start() {
         const mod = modResult.status === "fulfilled"
           ? modResult.value
           : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
-        // Si OMNI / Vercel n'a pas répondu -> on met en attente, on ne dit rien pour l'instant
         if (chatResult.status === "rejected") {
           console.log("⚠️ askAither échoué, message mis en attente pour retour de panne:", chatResult.reason?.message);
           addPending(jid, text.trim(), mediaType);
@@ -749,10 +732,8 @@ async function start() {
         const finalSuspect = mod.suspect || aitherSuspect;
         addStat('whatsapp', finalSuspect, text.trim(), mod);
 
-        // 1. Envoie le texte - dans la langue de l'utilisateur, comme avant
         await sock.sendMessage(jid, { text: reply });
 
-        // 2. Envoie l'IMAGE si OMNI en a généré une - légende = branding fixe, jamais traduit
         if (imageUrl) {
           console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100), "| caption:", imageCaption);
           await new Promise(r => setTimeout(r, 1000));
