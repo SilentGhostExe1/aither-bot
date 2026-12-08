@@ -486,18 +486,20 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
-// ===== OMNI : ENVOI TEXTE + MEDIA + RECUP IMAGE + LEGENDE BRANDING =====
+// ===== OMNI : ENVOI TEXTE + MEDIA + RECUP IMAGE + LEGENDE BRANDING + isFirstMessage =====
 async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
-  const recent = [...(histories.get(jid) || []), { role: "user", content: text }].slice(-10);
+  const prevHistory = histories.get(jid) || [];
+  const isFirstMessage = prevHistory.length === 0;
+  const recent = [...prevHistory, { role: "user", content: text }].slice(-10);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
   try {
-    let body = { messages: recent };
+    let body = { messages: recent, isFirstMessage };
     if (mediaBuffer) {
       body.mediaBase64 = mediaBuffer.toString("base64");
       body.mediaType = mediaType;
       body.mediaMime = mediaType === "audio" ? "audio/ogg;codecs=opus" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
-      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length);
+      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length, "| 1er message:", isFirstMessage);
     } else if (mediaType) {
       console.log("[RAILWAY] ⚠️ mediaBuffer NULL pour", mediaType, "- téléchargement Baileys échoué, on envoie sans média");
     }
