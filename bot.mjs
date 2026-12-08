@@ -14,6 +14,7 @@ import path from "path";
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const AUTH_DIR = path.join(DATA_DIR, "auth");
 const STATS_FILE = path.join(DATA_DIR, "stats.json");
+const PENDING_FILE = path.join(DATA_DIR, "pending.json");
 
 let USE_DATA_DIR = DATA_DIR;
 try {
@@ -24,6 +25,7 @@ try {
 }
 const FINAL_AUTH_DIR = USE_DATA_DIR === "." ? "auth" : AUTH_DIR;
 const FINAL_STATS_FILE = USE_DATA_DIR === "." ? "stats.json" : STATS_FILE;
+const FINAL_PENDING_FILE = USE_DATA_DIR === "." ? "pending.json" : PENDING_FILE;
 
 if (process.env.RESET_AUTH === "true") {
   try {
@@ -37,13 +39,13 @@ const BOT_SECRET = process.env.BOT_SECRET;
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
-// ===== CONFIG MODÉRATION IA =====
+// ===== CONFIG MODÉRATION IA - 2 MODÈLES GROQ EN FALLBACK =====
 const MODERATION_API_URL = process.env.MODERATION_API_URL ||
   "https://api.groq.com/openai/v1/chat/completions";
 const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
   process.env.GROQ_API_KEY;
-const MODERATION_MODEL = process.env.MODERATION_MODEL ||
-  "llama-3.3-70b-versatile";
+// Les 2 modèles qui remplacent llama-3.1-8b-instant et llama-3.3-70b-versatile (supprimés par Groq le 16 août 2026)
+const MODERATION_MODELS = (process.env.MODERATION_MODEL || "openai/gpt-oss-20b,openai/gpt-oss-120b").split(",").map(s => s.trim()).filter(Boolean);
 const MODERATION_TIMEOUT_MS = 6000;
 
 if (!AITHER_URL || !BOT_SECRET || !PHONE) {
@@ -58,16 +60,45 @@ if (!MODERATION_API_KEY) {
 console.log("PHONE utilisé:", PHONE);
 console.log("AUTH_DIR:", FINAL_AUTH_DIR);
 console.log("STATS_FILE:", FINAL_STATS_FILE);
+console.log("PENDING_FILE:", FINAL_PENDING_FILE);
+console.log("MODERATION_MODELS:", MODERATION_MODELS.join(" -> "));
 
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
 let RETRY_COUNT = 0;
+let IS_PROCESSING_PENDING = false;
 
 const histories = new Map();
 
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUSPECT_LOG = 100;
+
+// ===== FILE DES MESSAGES NON RÉPONDUS PENDANT LA PANNE =====
+let PENDING = [];
+function loadPending() {
+  try {
+    if (fs.existsSync(FINAL_PENDING_FILE)) {
+      const loaded = JSON.parse(fs.readFileSync(FINAL_PENDING_FILE, "utf8"));
+      if (Array.isArray(loaded)) PENDING = loaded;
+    }
+  } catch (e) { console.error("Erreur load pending:", e.message); }
+  console.log("📩 Pending restaurés:", PENDING.length);
+}
+function savePending() {
+  try {
+    fs.mkdirSync(path.dirname(FINAL_PENDING_FILE), { recursive: true });
+    fs.writeFileSync(FINAL_PENDING_FILE, JSON.stringify(PENDING));
+  } catch (e) { console.error("Erreur save pending:", e.message); }
+}
+function addPending(jid, text, mediaType = null) {
+  // On ne garde que le DERNIER message non répondu par utilisateur
+  PENDING = PENDING.filter(p => p.jid !== jid);
+  PENDING.push({ jid, text, mediaType, at: new Date().toISOString() });
+  savePending();
+  console.log("📩 Message mis en attente pour", jid, ":", text.slice(0, 60));
+}
+loadPending();
 
 // ===== STATS PERSISTANTES =====
 let STATS = {
@@ -237,7 +268,7 @@ function detectSuspectLocal(text) {
   return mots.some(m => t.includes(m));
 }
 
-// ===== MODÉRATION IA MULTILINGUE =====
+// ===== MODÉRATION IA MULTILINGUE - 2 MODÈLES GROQ EN FALLBACK =====
 async function detectSuspectAI(text) {
   if (!text || !text.trim()) {
     return { suspect: false, category: "none", severity: 0, reason: "", confidence: 100 };
@@ -297,60 +328,59 @@ Réponds UNIQUEMENT en JSON valide, sans markdown, sans explication :
 {"suspect":true|false,"category":"...","severity":0-3,"reason":"courte raison en français, max 120 chars","confidence":0-100}
 Message à classer (peut être en français, créole, espagnol, anglais, arabe ou toute autre langue) :
 """${safeText}"""`;
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), MODERATION_TIMEOUT_MS);
-    const res = await fetch(MODERATION_API_URL, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${MODERATION_API_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: MODERATION_MODEL,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: text }
-        ],
-        response_format: { type: "json_object" },
-        temperature: 0,
-        max_tokens: 200
-      }),
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      console.error("[MODERATION] HTTP", res.status, "| url:", MODERATION_API_URL, "| model:", MODERATION_MODEL, "|", errBody.slice(0, 300));
-      return {
-        suspect: detectSuspectLocal(text),
-        category: "api_error",
-        severity: 0,
-        reason: "erreur API, fallback local",
-        confidence: null
-      };
+  // On essaie les 2 modèles Groq l'un après l'autre
+  for (const model of MODERATION_MODELS) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), MODERATION_TIMEOUT_MS);
+      const res = await fetch(MODERATION_API_URL, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${MODERATION_API_KEY}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: text }
+          ],
+          response_format: { type: "json_object" },
+          temperature: 0,
+          max_tokens: 200
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timeout);
+      if (!res.ok) {
+        console.error("[MODERATION] HTTP", res.status, "model:", model, "- on essaie le suivant");
+        continue;
+      }
+      const data = await res.json();
+      const content = data?.choices?.[0]?.message?.content;
+      if (!content) throw new Error("réponse vide");
+      const parsed = JSON.parse(content);
+      const category = String(parsed.category || "none").toLowerCase();
+      const severity = Math.max(0, Math.min(3, Number(parsed.severity) || 0));
+      const reason = String(parsed.reason || "").slice(0, 120);
+      const confidence = Math.max(0, Math.min(100, Number(parsed.confidence) || 0));
+      const finalSuspect = parsed.suspect === true || (category !== "none" && severity >= 2);
+      console.log("[MODERATION]", { model, suspect: finalSuspect, category, severity, confidence, reason });
+      return { suspect: finalSuspect, category, severity, reason, confidence };
+    } catch (e) {
+      console.error("[MODERATION] Erreur model", model, ":", e.message, "- on essaie le suivant");
+      continue;
     }
-    const data = await res.json();
-    const content = data?.choices?.[0]?.message?.content;
-    if (!content) throw new Error("réponse vide");
-    const parsed = JSON.parse(content);
-    const category = String(parsed.category || "none").toLowerCase();
-    const severity = Math.max(0, Math.min(3, Number(parsed.severity) || 0));
-    const reason = String(parsed.reason || "").slice(0, 120);
-    const confidence = Math.max(0, Math.min(100, Number(parsed.confidence) || 0));
-    const finalSuspect = parsed.suspect === true || (category !== "none" && severity >= 2);
-    console.log("[MODERATION]", { suspect: finalSuspect, category, severity, confidence, reason });
-    return { suspect: finalSuspect, category, severity, reason, confidence };
-  } catch (e) {
-    console.error("[MODERATION] Erreur:", e.message);
-    return {
-      suspect: detectSuspectLocal(text),
-      category: "error_fallback",
-      severity: 0,
-      reason: "exception, fallback local",
-      confidence: null
-    };
   }
+  // Les 2 modèles Groq ont échoué -> on ne bloque PAS le bot, fallback local
+  console.log("[MODERATION] Tous les modèles Groq ont échoué, fallback local, on laisse passer");
+  return {
+    suspect: detectSuspectLocal(text),
+    category: "api_error",
+    severity: 0,
+    reason: "erreur API Groq, fallback local",
+    confidence: null
+  };
 }
 
 const server = http.createServer((req, res) => {
@@ -471,7 +501,8 @@ const server = http.createServer((req, res) => {
       newWhatsAppWeek: userStats.newWhatsAppWeek,
       appOnline: true,
       whatsappOnline: STATS.whatsappStatus === "online",
-      moderationEnabled: !!MODERATION_API_KEY
+      moderationEnabled: !!MODERATION_API_KEY,
+      pendingCount: PENDING.length
     }));
   }
   if (req.url === "/" || req.url === "/health") {
@@ -479,7 +510,8 @@ const server = http.createServer((req, res) => {
       success: true,
       status: "AITHER BOT EN LIGNE",
       whatsapp: STATS.whatsappStatus,
-      moderation: MODERATION_API_KEY ? "ia_active" : "local_only"
+      moderation: MODERATION_API_KEY ? "ia_active" : "local_only",
+      pending: PENDING.length
     }));
   }
   res.statusCode = 404;
@@ -519,6 +551,43 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// ===== RETOUR DE PANNE : il s'excuse avec ses propres mots + répond au message manqué =====
+async function processPending(sock) {
+  if (IS_PROCESSING_PENDING || PENDING.length === 0) return;
+  IS_PROCESSING_PENDING = true;
+  console.log("🔄 Retour de panne :", PENDING.length, "messages en attente");
+  const toProcess = [...PENDING];
+  PENDING = [];
+  savePending();
+  for (const item of toProcess) {
+    try {
+      // On ne lui donne PAS de phrase à réciter. On lui dit juste le contexte, c'est lui qui formule l'excuse.
+      const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
+      const result = await askAither(item.jid, returnPrompt, null, null);
+      await sock.sendMessage(item.jid, { text: result.reply });
+      if (result.imageUrl) {
+        await new Promise(r => setTimeout(r, 1000));
+        try {
+          if (result.imageUrl.startsWith("http")) {
+            await sock.sendMessage(item.jid, { image: { url: result.imageUrl }, caption: result.imageCaption });
+          } else if (result.imageUrl.startsWith("data:image")) {
+            const buf = Buffer.from(result.imageUrl.split(",")[1], "base64");
+            await sock.sendMessage(item.jid, { image: buf, caption: result.imageCaption });
+          }
+        } catch {}
+      }
+      console.log("✅ Message de retour envoyé à", item.jid);
+      await new Promise(r => setTimeout(r, 2000));
+    } catch (e) {
+      console.error("❌ Échec retour pour", item.jid, e.message);
+      // On remet en attente pour la prochaine fois
+      PENDING.push(item);
+      savePending();
+    }
+  }
+  IS_PROCESSING_PENDING = false;
 }
 
 // Télécharge un média Baileys en Buffer
@@ -582,6 +651,8 @@ async function start() {
       RETRY_COUNT = 0;
       STATS.whatsappStatus = "online";
       saveStats();
+      // Si il y avait des messages non répondus pendant la panne, on les traite
+      setTimeout(() => processPending(sock), 5000);
     }
     if (connection === "close") {
       STATS.whatsappStatus = "offline";
@@ -664,12 +735,17 @@ async function start() {
         const mod = modResult.status === "fulfilled"
           ? modResult.value
           : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
-        const reply = chatResult.status === "fulfilled"
-          ? chatResult.value.reply
-          : "Désolé, je n'ai pas pu répondre. Réessaie dans un instant.";
-        const imageUrl = chatResult.status === "fulfilled" ? chatResult.value.imageUrl : null;
-        const imageCaption = chatResult.status === "fulfilled" ? (chatResult.value.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence") : "Création IA • NEXORA OMNI V1 | AITHER Intelligence";
-        const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
+        // Si OMNI / Vercel n'a pas répondu -> on met en attente, on ne dit rien pour l'instant
+        if (chatResult.status === "rejected") {
+          console.log("⚠️ askAither échoué, message mis en attente pour retour de panne:", chatResult.reason?.message);
+          addPending(jid, text.trim(), mediaType);
+          addStat('whatsapp', mod.suspect || false, text.trim(), mod);
+          continue;
+        }
+        const reply = chatResult.value.reply;
+        const imageUrl = chatResult.value.imageUrl;
+        const imageCaption = chatResult.value.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence";
+        const aitherSuspect = chatResult.value.suspect;
         const finalSuspect = mod.suspect || aitherSuspect;
         addStat('whatsapp', finalSuspect, text.trim(), mod);
 
