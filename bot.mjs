@@ -543,6 +543,13 @@ const server = http.createServer((req, res) => {
         const aitherReply = chatResult.status === "fulfilled"
           ? chatResult.value.reply
           : null;
+        // ===== FIX LAB V3 - RENVOYER L'IMAGE AU LAB =====
+        const aitherImage = chatResult.status === "fulfilled"
+          ? chatResult.value.imageUrl
+          : null;
+        const aitherImageCaption = chatResult.status === "fulfilled"
+          ? chatResult.value.imageCaption
+          : null;
         const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
         const finalSuspect = mod.suspect || aitherSuspect;
         addStat('app', finalSuspect, text, mod);
@@ -552,6 +559,8 @@ const server = http.createServer((req, res) => {
           suspectCategory: mod.category,
           suspectSeverity: mod.severity,
           reply: aitherReply,
+          imageUrl: aitherImage,
+          imageCaption: aitherImageCaption,
           appToday: STATS.appToday,
           total: STATS.whatsappToday + STATS.appToday
         }));
