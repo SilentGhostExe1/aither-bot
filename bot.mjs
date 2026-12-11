@@ -161,7 +161,7 @@ async function processImage(buffer, command) {
           <defs>
             <radialGradient id="v" cx="50%" cy="50%" r="70%">
               <stop offset="60%" stop-color="#000" stop-opacity="0"/>
-              <stop offset="100%" stop-color="#000" stop-opacity="0.45"/>
+              <stop offset="100%" stop-color="#000" stop-opacity="0.25"/>
             </radialGradient>
           </defs>
           <rect width="100%" height="100%" fill="url(#v)"/>
@@ -169,15 +169,13 @@ async function processImage(buffer, command) {
       );
 
       pipeline = pipeline
-        // 1. Désature un peu + baisse la lumière
-        .modulate({ saturation: 0.8, brightness: 0.95 }) 
-        // 2. Teinte "Teal & Orange" (Lumières chaudes)
-        .tint({ r: 255, g: 235, b: 215 }) 
-        // 3. Contraste fort (noirs profonds)
-        .linear(1.15, -15) 
-        // 4. Ajout de la vignette (bords sombres)
+        // 1. Garde les couleurs naturelles, éclaircit légèrement
+        .modulate({ saturation: 1.1, brightness: 1.05 }) 
+        // 2. Contraste dramatique Hollywoodien
+        .linear(1.15, -10) 
+        // 3. Vignette douce (bords sombres)
         .composite([{ input: vignetteSvg, blend: 'multiply' }])
-        // 5. Légère netteté
+        // 4. Netteté
         .sharpen({ sigma: 0.8 });
       break;
     case "vibrant":
