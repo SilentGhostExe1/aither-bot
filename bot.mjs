@@ -91,7 +91,7 @@ async function detectImageIntentAI(text) {
   if (!text || !text.trim()) return null;
   if (!MODERATION_API_KEY) return null;
 
-  const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp.
+    const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp.
 L'utilisateur a envoyé une image accompagnée de ce texte : "${text.replace(/"/g, '\\"')}"
 L'utilisateur demande-t-il de MODIFIER, RETOUCHER ou AMÉLIORER cette image ?
 Si OUI, choisis le style le plus approprié parmi :
@@ -99,7 +99,7 @@ Si OUI, choisis le style le plus approprié parmi :
 - "cinema" (pour : style film, cinéma, colorimétrie chaude, cinematic)
 - "vibrant" (pour : couleurs vives, éclatant, pop, colorful)
 - "bw" (pour : noir et blanc, monochrome, black and white)
-- "portrait" (pour : visage, selfie, adoucir la peau, stylé, beau, beautiful, style)
+- "portrait" (pour : visage, selfie, adoucir la peau, stylé, beau, beautiful, style, hot, sexy, attirant)
 - "none" (si l'utilisateur demande juste ce qu'il y a sur la photo, ou parle d'autre chose)
 
 Réponds UNIQUEMENT en JSON valide, sans markdown :
