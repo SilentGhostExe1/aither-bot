@@ -74,6 +74,23 @@ const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUSPECT_LOG = 100;
 
+// ===== MESSAGE DE BIENVENUE MULTILINGUE =====
+function getWelcomeMessage(text) {
+  const t = (text || "").toLowerCase();
+  // Détection basique de la langue pour le message de bienvenue
+  if (t.includes("hello") || t.includes("hi") || t.includes("hey")) {
+    return `👋 *Welcome to AITHER!*\n\nI am *NEXORA OMNI V1*, your AI assistant. I can generate images, edit your photos, analyze documents, or answer any of your questions. 🚀\n\n📢 *To stay updated on my latest features* (like the upcoming OMNI V1.lite and NEXORA ONE+), join the official *AITHER GROUP* channel:\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
+  }
+  if (t.includes("hola") || t.includes("buenos")) {
+    return `👋 *¡Bienvenido a AITHER!*\n\nSoy *NEXORA OMNI V1*, tu asistente de IA. Puedo generar imágenes, editar tus fotos, analizar documentos o responder a todas tus preguntas. 🚀\n\n📢 *Para no perderte ninguna actualización* (como la llegada de OMNI V1.lite y NEXORA ONE+), únete al canal oficial de *AITHER GROUP*:\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
+  }
+  if (t.includes("bonjou") || t.includes("sak pase") || t.includes("kijan")) {
+    return `👋 *Byenveni sou AITHER !*\n\nMwen se *NEXORA OMNI V1*, asistan IA w. Mwen ka jenere imaj, modifye foto w, analize dokiman w, oswa reponn tout kesyon w yo. 🚀\n\n📢 *Pou w pa rate okenn mizajou* (tankou OMNI V1.lite ak NEXORA ONE+ k ap vini yo), antre nan chanèl ofisyèl *AITHER GROUP* la :\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
+  }
+  // Par défaut en Français
+  return `👋 *Bienvenue sur AITHER !*\n\nJe suis *NEXORA OMNI V1*, ton assistant IA. Je peux générer des images, retoucher tes photos, analyser tes documents ou répondre à toutes tes questions. 🚀\n\n📢 *Pour ne rien rater de mes mises à jour* (comme l'arrivée de OMNI V1.lite ou NEXORA ONE+), rejoins la chaîne officielle *AITHER GROUP* :\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
+}
+
 // ===== RETOUCHE PHOTO LOCALE (sharp) =====
 function detectImageCommand(caption) {
   if (!caption) return null;
@@ -86,7 +103,6 @@ function detectImageCommand(caption) {
   return null;
 }
 
-// Détecte les demandes d'édition (ajout d'objet, modification, etc.)
 function detectEditIntent(caption) {
   if (!caption) return false;
   const c = caption.toLowerCase();
@@ -100,7 +116,6 @@ function detectEditIntent(caption) {
   return editKeywords.some(kw => c.includes(kw));
 }
 
-// Détecte l'intention de retouche photo, peu importe la langue
 async function detectImageIntentAI(text) {
   if (!text || !text.trim()) return null;
   if (!MODERATION_API_KEY) return null;
@@ -821,6 +836,10 @@ async function start() {
         let mediaBuffer = null;
         let mediaType = null;
 
+        // Vérification du premier message pour le message de bienvenue
+        const prevHistory = histories.get(jid) || [];
+        const isFirstMessage = prevHistory.length === 0;
+
         if (m.audioMessage || m.pttMessage) {
           const audioMsg = m.audioMessage || m.pttMessage;
           mediaBuffer = await downloadMedia(audioMsg, "audio");
@@ -833,18 +852,13 @@ async function start() {
           mediaType = "image";
           const caption = m.imageMessage.caption || "";
           
-          // 1. Détection locale rapide
           let editCmd = detectImageCommand(caption);
-          
-          // 2. Si pas trouvé, détection par IA multilingue
           if (!editCmd && caption) {
             editCmd = await detectImageIntentAI(caption);
           }
 
-          // 3. Si c'est une demande d'édition (ajout d'objet, etc.), on laisse passer à Vercel
           if (!editCmd && caption && detectEditIntent(caption)) {
             console.log("[EDIT INTENT] Demande d'édition détectée:", caption.slice(0, 80));
-            // On ne fait rien localement, on laisse le flux continuer vers Vercel
           }
 
           if (editCmd && mediaBuffer) {
@@ -928,6 +942,16 @@ async function start() {
         }
 
         if (!text) continue;
+        
+        // ===== MESSAGE DE BIENVENUE =====
+        // On envoie le message de bienvenue uniquement si c'est le premier message texte
+        if (isFirstMessage && !m.imageMessage && !m.documentMessage && !m.audioMessage) {
+          const welcomeMsg = getWelcomeMessage(text);
+          await sock.sendMessage(replyJid, { text: welcomeMsg });
+          // Petite pause pour que le message de bienvenue s'affiche avant la réponse de l'IA
+          await new Promise(r => setTimeout(r, 1000));
+        }
+
         const MAX_WA_TEXT = 4000;
         if (text.length > MAX_WA_TEXT) {
           console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
