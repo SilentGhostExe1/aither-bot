@@ -48,10 +48,6 @@ const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
 const MODERATION_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
 const MODERATION_TIMEOUT_MS = 6000;
 
-// ===== CONFIG IMAGE - LAB UNIQUEMENT - FLUX via Hugging Face =====
-const HF_API_KEY = process.env.HF_API_KEY;
-const HF_MODEL = "black-forest-labs/FLUX.1-schnell";
-
 if (!AITHER_URL || !BOT_SECRET || !PHONE) {
   console.error("AITHER_URL, BOT_SECRET ou PHONE manquant");
   process.exit(1);
@@ -60,16 +56,12 @@ if (!AITHER_URL || !BOT_SECRET || !PHONE) {
 if (!MODERATION_API_KEY) {
   console.warn("⚠️ MODERATION_API_KEY / GROQ_API_KEY absent — la modération IA ne fonctionnera pas (fallback local uniquement)");
 }
-if (!HF_API_KEY) {
-  console.warn("⚠️ HF_API_KEY absent — génération d'image LAB (FLUX) ne fonctionnera pas.");
-}
 
 console.log("PHONE utilisé:", PHONE);
 console.log("AUTH_DIR:", FINAL_AUTH_DIR);
 console.log("STATS_FILE:", FINAL_STATS_FILE);
 console.log("PENDING_FILE:", FINAL_PENDING_FILE);
 console.log("MODERATION_MODELS:", MODERATION_MODELS.join(" -> "));
-console.log("IMAGE LAB:", HF_MODEL, "| HF Key:", HF_API_KEY ? "OK ✅" : "MANQUANTE ❌");
 
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
@@ -81,83 +73,6 @@ const histories = new Map();
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUSPECT_LOG = 100;
-
-// ===== VRAIE GÉNÉRATION D'IMAGE - LAB UNIQUEMENT - FLUX =====
-function detectImageGenRequest(text) {
-  if (!text) return null;
-  const t = text.toLowerCase();
-  const keywords = ["génère une image", "genere une image", "générer une image", "generate image", "crée une image", "cree une image", "créer une image", "dessine", "draw", "génère", "genere", "generate an image", "create an image", "make an image", "une image de", "une image :"];
-  const isImage = keywords.some(k => t.includes(k));
-  if (!isImage) return null;
-  let prompt = text
-    .replace(/\[.*?\]/g, "")
-    .replace(/génère une image.*?:/i, "")
-    .replace(/genere une image.*?:/i, "")
-    .replace(/générer une image.*?:/i, "")
-    .replace(/generate an image.*?:/i, "")
-    .replace(/generate image.*?:/i, "")
-    .replace(/crée une image.*?:/i, "")
-    .replace(/cree une image.*?:/i, "")
-    .replace(/créer une image.*?:/i, "")
-    .replace(/génère une image/i, "")
-    .replace(/genere une image/i, "")
-    .replace(/generate image/i, "")
-    .replace(/crée une image/i, "")
-    .replace(/dessine/i, "")
-    .replace(/draw/i, "")
-    .replace(/Message: /i, "")
-    .replace(/Message de l'utilisateur: /i, "")
-    .replace(/Utilisateur:.*?\n/g, "")
-    .trim();
-  const lines = prompt.split("\n").map(l => l.trim()).filter(l => l.length > 3 && !l.toLowerCase().startsWith("projet:") && !l.toLowerCase().startsWith("utilisateur:") && !l.toLowerCase().startsWith("modèle") && !l.toLowerCase().startsWith("langue") && !l.toLowerCase().startsWith("température") && !l.toLowerCase().startsWith("à propos") && !l.toLowerCase().startsWith("tu connais"));
-  if (lines.length > 0) prompt = lines[lines.length - 1];
-  if (prompt.length < 3) prompt = "A beautiful futuristic city";
-  return prompt;
-}
-
-async function generateRealImage(prompt) {
-  if (!HF_API_KEY) {
-    console.log("❌ HF_API_KEY manquant - impossible de générer une vraie image LAB");
-    return null;
-  }
-  const enhancedPrompt = `${prompt}, high quality, detailed, professional photography, sharp, vibrant colors`;
-  try {
-    console.log("🎨 [FLUX LAB] Génération:", enhancedPrompt);
-    const res = await fetch(`https://api-inference.huggingface.co/models/${HF_MODEL}`, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${HF_API_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ inputs: enhancedPrompt })
-    });
-    if (!res.ok) {
-      console.log("❌ [FLUX LAB] Erreur HTTP:", res.status, "- on essaie SDXL");
-      const res2 = await fetch(`https://api-inference.huggingface.co/models/stabilityai/stable-diffusion-xl-base-1.0`, {
-        method: "POST",
-        headers: { "Authorization": `Bearer ${HF_API_KEY}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ inputs: enhancedPrompt })
-      });
-      if (!res2.ok) {
-        console.log("❌ [SDXL LAB] Erreur HTTP:", res2.status);
-        return null;
-      }
-      const buf2 = Buffer.from(await res2.arrayBuffer());
-      if (buf2.length < 5000) return null;
-      return `data:image/jpeg;base64,${buf2.toString("base64")}`;
-    }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 5000) {
-      console.log("❌ [FLUX LAB] Réponse trop petite:", buf.toString().slice(0, 300));
-      return null;
-    }
-    console.log("✅ [FLUX LAB] Image générée, taille:", buf.length);
-    return `data:image/jpeg;base64,${buf.toString("base64")}`;
-  } catch (e) {
-    console.error("❌ [FLUX LAB] Erreur:", e.message);
-    return null;
-  }
-}
 
 // ===== RETOUCHE PHOTO LOCALE (sharp) =====
 function detectImageCommand(caption) {
@@ -171,6 +86,7 @@ function detectImageCommand(caption) {
   return null;
 }
 
+// Détecte les demandes d'édition (ajout d'objet, modification, etc.)
 function detectEditIntent(caption) {
   if (!caption) return false;
   const c = caption.toLowerCase();
@@ -184,9 +100,11 @@ function detectEditIntent(caption) {
   return editKeywords.some(kw => c.includes(kw));
 }
 
+// Détecte l'intention de retouche photo, peu importe la langue
 async function detectImageIntentAI(text) {
   if (!text || !text.trim()) return null;
   if (!MODERATION_API_KEY) return null;
+
   const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp.
 L'utilisateur a envoyé une image accompagnée de ce texte : "${text.replace(/"/g, '\\"')}"
 L'utilisateur demande-t-il de MODIFIER, RETOUCHER ou AMÉLIORER cette image ?
@@ -197,9 +115,11 @@ Si OUI, choisis le style le plus approprié parmi :
 - "bw" (pour : noir et blanc, monochrome, black and white)
 - "portrait" (pour : visage, selfie, adoucir la peau, stylé, beau, beautiful, style, hot, sexy, attirant)
 - "none" (si l'utilisateur demande juste ce qu'il y a sur la photo, ou parle d'autre chose)
+
 Réponds UNIQUEMENT en JSON valide, sans markdown :
 {"isEdit": true|false, "style": "hd|cinema|vibrant|bw|portrait|none"}
 `;
+
   try {
     const res = await fetch(MODERATION_API_URL, {
       method: "POST",
@@ -219,6 +139,7 @@ Réponds UNIQUEMENT en JSON valide, sans markdown :
     const data = await res.json();
     const content = data?.choices?.[0]?.message?.content;
     if (!content) return null;
+    
     const parsed = JSON.parse(content);
     if (parsed.isEdit && parsed.style !== "none") {
       console.log("[IMAGE INTENT] Détecté par IA:", parsed.style);
@@ -234,12 +155,18 @@ Réponds UNIQUEMENT en JSON valide, sans markdown :
 async function processImage(buffer, command) {
   let pipeline = sharp(buffer, { failOn: "none" }).rotate();
   const meta = await sharp(buffer).metadata();
+  
   if (meta.width > 2048 || meta.height > 2048) {
     pipeline = pipeline.resize(2048, 2048, { fit: "inside", withoutEnlargement: true });
   }
+  
   switch (command) {
     case "hd":
-      pipeline = pipeline.sharpen({ sigma: 1.4, m1: 1.2, m2: 0.6 }).normalize().modulate({ saturation: 1.15, brightness: 1.02 }).linear(1.05, -5);
+      pipeline = pipeline
+        .sharpen({ sigma: 1.4, m1: 1.2, m2: 0.6 })
+        .normalize()
+        .modulate({ saturation: 1.15, brightness: 1.02 })
+        .linear(1.05, -5);
       break;
     case "cinema":
       const vignetteSvg = Buffer.from(
@@ -253,16 +180,28 @@ async function processImage(buffer, command) {
           <rect width="100%" height="100%" fill="url(#v)"/>
         </svg>`
       );
-      pipeline = pipeline.modulate({ saturation: 1.1, brightness: 1.05 }).linear(1.15, -10).composite([{ input: vignetteSvg, blend: 'multiply' }]).sharpen({ sigma: 0.8 });
+
+      pipeline = pipeline
+        .modulate({ saturation: 1.1, brightness: 1.05 }) 
+        .linear(1.15, -10) 
+        .composite([{ input: vignetteSvg, blend: 'multiply' }])
+        .sharpen({ sigma: 0.8 });
       break;
     case "vibrant":
-      pipeline = pipeline.modulate({ saturation: 1.45, brightness: 1.05 }).sharpen({ sigma: 1.0 });
+      pipeline = pipeline
+        .modulate({ saturation: 1.45, brightness: 1.05 })
+        .sharpen({ sigma: 1.0 });
       break;
     case "bw":
-      pipeline = pipeline.grayscale().linear(1.25, -25).sharpen({ sigma: 1.2 });
+      pipeline = pipeline
+        .grayscale()
+        .linear(1.25, -25)
+        .sharpen({ sigma: 1.2 });
       break;
     case "portrait":
-      pipeline = pipeline.modulate({ brightness: 1.03, saturation: 1.1 }).sharpen({ sigma: 0.7, m1: 0.8, m2: 0.3 });
+      pipeline = pipeline
+        .modulate({ brightness: 1.03, saturation: 1.1 })
+        .sharpen({ sigma: 0.7, m1: 0.8, m2: 0.3 });
       break;
     default:
       pipeline = pipeline.sharpen({ sigma: 1.0 });
@@ -594,40 +533,15 @@ const server = http.createServer((req, res) => {
         const appUserId = String(parsed.userId || parsed.user || parsed.user_id || "anonymous").trim();
         trackUser('app', appUserId);
         console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
-
-        // ===== LAB UNIQUEMENT - SI C'EST UNE IMAGE, FLUX DIRECTEMENT =====
-        const imagePrompt = detectImageGenRequest(text);
-        let modResult;
-        let chatResult;
-        if (imagePrompt) {
-          console.log("🖼️ [LAB] FLUX demandée:", imagePrompt);
-          const realImage = await generateRealImage(imagePrompt);
-          if (realImage) {
-            chatResult = { status: "fulfilled", value: { reply: `Voilà ton image générée 🎨\n\n**Prompt:** ${imagePrompt}\n\nC'est une vraie génération FLUX, pas Pollinations. Dis-moi si tu veux une autre version.`, suspect: false, imageUrl: realImage, imageCaption: `Création IA • ${imagePrompt} • FLUX • NEXORA OMNI V1 | AITHER` } };
-          } else {
-            chatResult = { status: "fulfilled", value: { reply: `❌ La génération d'image a échoué.\n\nVérifie que HF_API_KEY est bien dans Railway et que tu as redéployé.\n\nPrompt: ${imagePrompt}`, suspect: false, imageUrl: null, imageCaption: null } };
-          }
-          modResult = { status: "fulfilled", value: { suspect: false, category: "none", severity: 0, reason: "", confidence: 100 } };
-        } else {
-          const results = await Promise.allSettled([
-            detectSuspectAI(text),
-            askAither("app-" + appUserId, text)
-          ]);
-          modResult = results[0];
-          chatResult = results[1];
-        }
-
+        const [modResult, chatResult] = await Promise.allSettled([
+          detectSuspectAI(text),
+          askAither("app-" + appUserId, text)
+        ]);
         const mod = modResult.status === "fulfilled"
           ? modResult.value
           : { suspect: detectSuspectLocal(text), category: "fallback", severity: 0, reason: "", confidence: null };
         const aitherReply = chatResult.status === "fulfilled"
           ? chatResult.value.reply
-          : null;
-        const aitherImage = chatResult.status === "fulfilled"
-          ? chatResult.value.imageUrl
-          : null;
-        const aitherImageCaption = chatResult.status === "fulfilled"
-          ? chatResult.value.imageCaption
           : null;
         const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
         const finalSuspect = mod.suspect || aitherSuspect;
@@ -638,8 +552,6 @@ const server = http.createServer((req, res) => {
           suspectCategory: mod.category,
           suspectSeverity: mod.severity,
           reply: aitherReply,
-          imageUrl: aitherImage,
-          imageCaption: aitherImageCaption,
           appToday: STATS.appToday,
           total: STATS.whatsappToday + STATS.appToday
         }));
@@ -920,13 +832,21 @@ async function start() {
           mediaBuffer = await downloadMedia(m.imageMessage, "image");
           mediaType = "image";
           const caption = m.imageMessage.caption || "";
+          
+          // 1. Détection locale rapide
           let editCmd = detectImageCommand(caption);
+          
+          // 2. Si pas trouvé, détection par IA multilingue
           if (!editCmd && caption) {
             editCmd = await detectImageIntentAI(caption);
           }
+
+          // 3. Si c'est une demande d'édition (ajout d'objet, etc.), on laisse passer à Vercel
           if (!editCmd && caption && detectEditIntent(caption)) {
             console.log("[EDIT INTENT] Demande d'édition détectée:", caption.slice(0, 80));
+            // On ne fait rien localement, on laisse le flux continuer vers Vercel
           }
+
           if (editCmd && mediaBuffer) {
             try {
               await sock.sendPresenceUpdate("composing", replyJid);
@@ -944,6 +864,7 @@ async function start() {
               continue;
             }
           }
+
           text = caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
           console.log("🖼️ Image reçue (analyse IA), taille:", mediaBuffer?.length);
         }
@@ -951,14 +872,17 @@ async function start() {
           const mimetype = m.documentMessage.mimetype || "";
           const fileName = m.documentMessage.fileName || "";
           const isImage = mimetype.startsWith("image/") || /\.(jpg|jpeg|png|webp)$/i.test(fileName);
+
           if (isImage) {
             mediaBuffer = await downloadMedia(m.documentMessage, "document");
             mediaType = "image";
             const caption = m.documentMessage.caption || "";
+            
             let editCmd = detectImageCommand(caption);
             if (!editCmd && caption) {
               editCmd = await detectImageIntentAI(caption);
             }
+
             if (editCmd && mediaBuffer) {
               try {
                 await sock.sendPresenceUpdate("composing", replyJid);
@@ -976,6 +900,7 @@ async function start() {
                 continue;
               }
             }
+
             text = caption || "Décris en détail ce que tu vois sur cette image et réponds en court";
           } else {
             mediaBuffer = await downloadMedia(m.documentMessage, "document");
@@ -991,6 +916,7 @@ async function start() {
           console.log("🎬 Vidéo reçue");
         }
 
+        // Menu photo (uniquement pour les messages texte purs)
         if (!m.imageMessage && !m.documentMessage && text) {
           const t = text.toLowerCase().trim();
           if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
@@ -1009,8 +935,6 @@ async function start() {
         }
         console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length);
         await sock.sendPresenceUpdate("composing", replyJid);
-
-        // ===== WHATSAPP - AUCUNE MODIF FLUX ICI, COMME AVANT =====
         const [modResult, chatResult] = await Promise.allSettled([
           detectSuspectAI(text.trim()),
           askAither(jid, text.trim(), mediaBuffer, mediaType)
