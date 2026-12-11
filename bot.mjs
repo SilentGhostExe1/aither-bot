@@ -40,7 +40,7 @@ const BOT_SECRET = process.env.BOT_SECRET;
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
-// ===== CONFIG MODÉRATION IA - FORCÉ EN DUR, ON IGNORE LA VARIABLE RAILWAY =====
+// ===== CONFIG MODÉRATION IA =====
 const MODERATION_API_URL = process.env.MODERATION_API_URL ||
   "https://api.groq.com/openai/v1/chat/completions";
 const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
@@ -86,12 +86,26 @@ function detectImageCommand(caption) {
   return null;
 }
 
+// Détecte les demandes d'édition (ajout d'objet, modification, etc.)
+function detectEditIntent(caption) {
+  if (!caption) return false;
+  const c = caption.toLowerCase();
+  const editKeywords = [
+    "ajoute", "ajouter", "mets", "mettre", "enlève", "enlever", "supprime", "supprimer",
+    "change", "changer", "modifie", "modifier", "transforme", "transformer",
+    "remplace", "remplacer", "colore", "colorie", "mets une", "mets un",
+    "ajoute une", "ajoute un", "à côté", "a coté", "derrière", "devant",
+    "add", "remove", "change", "put", "place", "make it", "turn it into"
+  ];
+  return editKeywords.some(kw => c.includes(kw));
+}
+
 // Détecte l'intention de retouche photo, peu importe la langue
 async function detectImageIntentAI(text) {
   if (!text || !text.trim()) return null;
   if (!MODERATION_API_KEY) return null;
 
-    const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp.
+  const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp.
 L'utilisateur a envoyé une image accompagnée de ce texte : "${text.replace(/"/g, '\\"')}"
 L'utilisateur demande-t-il de MODIFIER, RETOUCHER ou AMÉLIORER cette image ?
 Si OUI, choisis le style le plus approprié parmi :
@@ -155,7 +169,6 @@ async function processImage(buffer, command) {
         .linear(1.05, -5);
       break;
     case "cinema":
-      // Vignette SVG qui s'adapte à 100% à la taille de l'image
       const vignetteSvg = Buffer.from(
         `<svg width="100%" height="100%" viewBox="0 0 1000 1000" preserveAspectRatio="none">
           <defs>
@@ -169,13 +182,9 @@ async function processImage(buffer, command) {
       );
 
       pipeline = pipeline
-        // 1. Garde les couleurs naturelles, éclaircit légèrement
         .modulate({ saturation: 1.1, brightness: 1.05 }) 
-        // 2. Contraste dramatique Hollywoodien
         .linear(1.15, -10) 
-        // 3. Vignette douce (bords sombres)
         .composite([{ input: vignetteSvg, blend: 'multiply' }])
-        // 4. Netteté
         .sharpen({ sigma: 0.8 });
       break;
     case "vibrant":
@@ -824,9 +833,18 @@ async function start() {
           mediaType = "image";
           const caption = m.imageMessage.caption || "";
           
+          // 1. Détection locale rapide
           let editCmd = detectImageCommand(caption);
+          
+          // 2. Si pas trouvé, détection par IA multilingue
           if (!editCmd && caption) {
             editCmd = await detectImageIntentAI(caption);
+          }
+
+          // 3. Si c'est une demande d'édition (ajout d'objet, etc.), on laisse passer à Vercel
+          if (!editCmd && caption && detectEditIntent(caption)) {
+            console.log("[EDIT INTENT] Demande d'édition détectée:", caption.slice(0, 80));
+            // On ne fait rien localement, on laisse le flux continuer vers Vercel
           }
 
           if (editCmd && mediaBuffer) {
@@ -903,7 +921,7 @@ async function start() {
           const t = text.toLowerCase().trim();
           if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
             await sock.sendMessage(replyJid, {
-              text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma (Teal & Orange)\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).`
+              text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma (Teal & Orange)\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Pour les modifications (ex: "ajoute une voiture"), envoie la photo avec ta demande en légende.\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).`
             });
             continue;
           }
