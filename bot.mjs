@@ -712,7 +712,12 @@ async function start() {
           console.log("🎬 Vidéo reçue");
         }
 
-        if (!text || text.length > 4000) continue;
+        if (!text) continue;
+        const MAX_WA_TEXT = 4000;
+        if (text.length > MAX_WA_TEXT) {
+          console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
+          text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus. Réponds à ce début et préviens brièvement l'utilisateur que la fin de son message n'a pas pu être lue.]";
+        }
         console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length);
         await sock.sendPresenceUpdate("composing", replyJid);
         const [modResult, chatResult] = await Promise.allSettled([
