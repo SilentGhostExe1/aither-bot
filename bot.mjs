@@ -9,6 +9,7 @@ import pino from "pino";
 import http from "http";
 import fs from "fs";
 import path from "path";
+import sharp from "sharp";
 
 // ===== PERSISTANCE RAILWAY VOLUME =====
 const DATA_DIR = process.env.DATA_DIR || "/data";
@@ -73,6 +74,61 @@ const histories = new Map();
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUSPECT_LOG = 100;
+
+// ===== RETOUCHE PHOTO LOCALE (sharp) =====
+function detectImageCommand(caption) {
+  if (!caption) return null;
+  const c = caption.toLowerCase().trim();
+  if (/^(net|nett|sharp|nettoie|améliore|ameliore|hd|qualité|qualite)/i.test(c)) return "hd";
+  if (/(cinéma|cinema|movie|film)/i.test(c)) return "cinema";
+  if (/(vibrant|vif|couleur|coloré|colore)/i.test(c)) return "vibrant";
+  if (/(noir|bw|black.?white|n&b)/i.test(c)) return "bw";
+  if (/(portrait|visage|face|selfie|peau)/i.test(c)) return "portrait";
+  return null;
+}
+
+async function processImage(buffer, command) {
+  let pipeline = sharp(buffer, { failOn: "none" }).rotate();
+  const meta = await sharp(buffer).metadata();
+  if (meta.width > 2048 || meta.height > 2048) {
+    pipeline = pipeline.resize(2048, 2048, { fit: "inside", withoutEnlargement: true });
+  }
+  switch (command) {
+    case "hd":
+      pipeline = pipeline
+        .sharpen({ sigma: 1.4, m1: 1.2, m2: 0.6 })
+        .normalize()
+        .modulate({ saturation: 1.15, brightness: 1.02 })
+        .linear(1.05, -5);
+      break;
+    case "cinema":
+      pipeline = pipeline
+        .modulate({ brightness: 0.98, saturation: 0.85 })
+        .tint({ r: 255, g: 240, b: 220 })
+        .linear(1.08, -10)
+        .sharpen({ sigma: 0.8 });
+      break;
+    case "vibrant":
+      pipeline = pipeline
+        .modulate({ saturation: 1.45, brightness: 1.05 })
+        .sharpen({ sigma: 1.0 });
+      break;
+    case "bw":
+      pipeline = pipeline
+        .grayscale()
+        .linear(1.25, -25)
+        .sharpen({ sigma: 1.2 });
+      break;
+    case "portrait":
+      pipeline = pipeline
+        .modulate({ brightness: 1.03, saturation: 1.1 })
+        .sharpen({ sigma: 0.7, m1: 0.8, m2: 0.3 });
+      break;
+    default:
+      pipeline = pipeline.sharpen({ sigma: 1.0 });
+  }
+  return pipeline.jpeg({ quality: 92 }).toBuffer();
+}
 
 // ===== FILE DES MESSAGES NON RÉPONDUS PENDANT LA PANNE =====
 let PENDING = [];
@@ -696,20 +752,83 @@ async function start() {
         else if (m.imageMessage) {
           mediaBuffer = await downloadMedia(m.imageMessage, "image");
           mediaType = "image";
-          text = m.imageMessage.caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
-          console.log("🖼️ Image reçue, taille:", mediaBuffer?.length);
+          const caption = m.imageMessage.caption || "";
+          const editCmd = detectImageCommand(caption);
+
+          if (editCmd && mediaBuffer) {
+            try {
+              await sock.sendPresenceUpdate("composing", replyJid);
+              await sock.sendMessage(replyJid, { text: "🎨 Retouche en cours…" });
+              const edited = await processImage(mediaBuffer, editCmd);
+              await sock.sendMessage(replyJid, {
+                image: edited,
+                caption: `✨ Retouche *${editCmd}* • AITHER Intelligence\n💡 Pour une qualité max, envoie ta photo en *Document* (📎).`
+              });
+              addStat('whatsapp', false, `[IMAGE EDIT: ${editCmd}]`, null);
+              continue;
+            } catch (e) {
+              console.error("❌ Retouche erreur:", e.message);
+              await sock.sendMessage(replyJid, { text: "❌ Retouche impossible. Réessaie avec une autre photo." });
+              continue;
+            }
+          }
+
+          text = caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
+          console.log("🖼️ Image reçue (analyse IA), taille:", mediaBuffer?.length);
         }
         else if (m.documentMessage) {
-          mediaBuffer = await downloadMedia(m.documentMessage, "document");
-          mediaType = "document";
-          text = m.documentMessage.caption || "Lis ce fichier et résume-le en court";
-          console.log("📄 Document reçu");
+          const mimetype = m.documentMessage.mimetype || "";
+          const fileName = m.documentMessage.fileName || "";
+          const isImage = mimetype.startsWith("image/") || /\.(jpg|jpeg|png|webp)$/i.test(fileName);
+
+          if (isImage) {
+            mediaBuffer = await downloadMedia(m.documentMessage, "document");
+            mediaType = "image";
+            const caption = m.documentMessage.caption || "";
+            const editCmd = detectImageCommand(caption);
+
+            if (editCmd && mediaBuffer) {
+              try {
+                await sock.sendPresenceUpdate("composing", replyJid);
+                await sock.sendMessage(replyJid, { text: "🎨 Retouche en cours (qualité originale)…" });
+                const edited = await processImage(mediaBuffer, editCmd);
+                await sock.sendMessage(replyJid, {
+                  image: edited,
+                  caption: `✨ Retouche *${editCmd}* • AITHER Intelligence`
+                });
+                addStat('whatsapp', false, `[IMAGE EDIT DOC: ${editCmd}]`, null);
+                continue;
+              } catch (e) {
+                console.error("❌ Retouche doc erreur:", e.message);
+                await sock.sendMessage(replyJid, { text: "❌ Retouche impossible. Réessaie." });
+                continue;
+              }
+            }
+
+            text = caption || "Décris en détail ce que tu vois sur cette image et réponds en court";
+          } else {
+            mediaBuffer = await downloadMedia(m.documentMessage, "document");
+            mediaType = "document";
+            text = m.documentMessage.caption || "Lis ce fichier et résume-le en court";
+            console.log("📄 Document reçu");
+          }
         }
         else if (m.videoMessage) {
           mediaBuffer = await downloadMedia(m.videoMessage, "video");
           mediaType = "video";
           text = m.videoMessage.caption || "Décris ce que tu vois dans ce fichier";
           console.log("🎬 Vidéo reçue");
+        }
+
+        // Menu photo (uniquement pour les messages texte purs)
+        if (!m.imageMessage && !m.documentMessage && text) {
+          const t = text.toLowerCase().trim();
+          if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
+            await sock.sendMessage(replyJid, {
+              text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).`
+            });
+            continue;
+          }
         }
 
         if (!text) continue;
