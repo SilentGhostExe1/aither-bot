@@ -675,7 +675,7 @@ async function start() {
     for (const msg of messages) {
       try {
         const jid = msg.key.remoteJid;
-        if (!jid || msg.key.fromMe || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
+        if (!jid || msg.key.fromMe || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
         const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
         const replyJid = jid.endsWith("@lid") && altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
         const phone = jid.split('@')[0];
