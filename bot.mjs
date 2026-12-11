@@ -45,7 +45,6 @@ const MODERATION_API_URL = process.env.MODERATION_API_URL ||
   "https://api.groq.com/openai/v1/chat/completions";
 const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
   process.env.GROQ_API_KEY;
-// ✅ CORRIGÉ : on ignore process.env.MODERATION_MODEL, sinon l'ancienne valeur llama-3.1-8b-instant écrase tout
 const MODERATION_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
 const MODERATION_TIMEOUT_MS = 6000;
 
@@ -87,12 +86,66 @@ function detectImageCommand(caption) {
   return null;
 }
 
+// Détecte l'intention de retouche photo, peu importe la langue
+async function detectImageIntentAI(text) {
+  if (!text || !text.trim()) return null;
+  if (!MODERATION_API_KEY) return null;
+
+  const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp.
+L'utilisateur a envoyé une image accompagnée de ce texte : "${text.replace(/"/g, '\\"')}"
+L'utilisateur demande-t-il de MODIFIER, RETOUCHER ou AMÉLIORER cette image ?
+Si OUI, choisis le style le plus approprié parmi :
+- "hd" (pour : plus nette, meilleure qualité, flou, agrandir, upscale, clearer)
+- "cinema" (pour : style film, cinéma, colorimétrie chaude, cinematic)
+- "vibrant" (pour : couleurs vives, éclatant, pop, colorful)
+- "bw" (pour : noir et blanc, monochrome, black and white)
+- "portrait" (pour : visage, selfie, adoucir la peau, stylé, beau, beautiful, style)
+- "none" (si l'utilisateur demande juste ce qu'il y a sur la photo, ou parle d'autre chose)
+
+Réponds UNIQUEMENT en JSON valide, sans markdown :
+{"isEdit": true|false, "style": "hd|cinema|vibrant|bw|portrait|none"}
+`;
+
+  try {
+    const res = await fetch(MODERATION_API_URL, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${MODERATION_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: "openai/gpt-oss-20b",
+        messages: [{ role: "user", content: systemPrompt }],
+        response_format: { type: "json_object" },
+        temperature: 0,
+        max_tokens: 50
+      })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) return null;
+    
+    const parsed = JSON.parse(content);
+    if (parsed.isEdit && parsed.style !== "none") {
+      console.log("[IMAGE INTENT] Détecté par IA:", parsed.style);
+      return parsed.style;
+    }
+    return null;
+  } catch (e) {
+    console.error("[IMAGE INTENT] Erreur:", e.message);
+    return null;
+  }
+}
+
 async function processImage(buffer, command) {
   let pipeline = sharp(buffer, { failOn: "none" }).rotate();
   const meta = await sharp(buffer).metadata();
+  
   if (meta.width > 2048 || meta.height > 2048) {
     pipeline = pipeline.resize(2048, 2048, { fit: "inside", withoutEnlargement: true });
   }
+  
   switch (command) {
     case "hd":
       pipeline = pipeline
@@ -102,10 +155,29 @@ async function processImage(buffer, command) {
         .linear(1.05, -5);
       break;
     case "cinema":
+      // Vignette SVG qui s'adapte à 100% à la taille de l'image
+      const vignetteSvg = Buffer.from(
+        `<svg width="100%" height="100%" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+          <defs>
+            <radialGradient id="v" cx="50%" cy="50%" r="70%">
+              <stop offset="60%" stop-color="#000" stop-opacity="0"/>
+              <stop offset="100%" stop-color="#000" stop-opacity="0.45"/>
+            </radialGradient>
+          </defs>
+          <rect width="100%" height="100%" fill="url(#v)"/>
+        </svg>`
+      );
+
       pipeline = pipeline
-        .modulate({ brightness: 0.98, saturation: 0.85 })
-        .tint({ r: 255, g: 240, b: 220 })
-        .linear(1.08, -10)
+        // 1. Désature un peu + baisse la lumière
+        .modulate({ saturation: 0.8, brightness: 0.95 }) 
+        // 2. Teinte "Teal & Orange" (Lumières chaudes)
+        .tint({ r: 255, g: 235, b: 215 }) 
+        // 3. Contraste fort (noirs profonds)
+        .linear(1.15, -15) 
+        // 4. Ajout de la vignette (bords sombres)
+        .composite([{ input: vignetteSvg, blend: 'multiply' }])
+        // 5. Légère netteté
         .sharpen({ sigma: 0.8 });
       break;
     case "vibrant":
@@ -753,12 +825,16 @@ async function start() {
           mediaBuffer = await downloadMedia(m.imageMessage, "image");
           mediaType = "image";
           const caption = m.imageMessage.caption || "";
-          const editCmd = detectImageCommand(caption);
+          
+          let editCmd = detectImageCommand(caption);
+          if (!editCmd && caption) {
+            editCmd = await detectImageIntentAI(caption);
+          }
 
           if (editCmd && mediaBuffer) {
             try {
               await sock.sendPresenceUpdate("composing", replyJid);
-              await sock.sendMessage(replyJid, { text: "🎨 Retouche en cours…" });
+              await sock.sendMessage(replyJid, { text: `🎨 Retouche *${editCmd}* en cours…` });
               const edited = await processImage(mediaBuffer, editCmd);
               await sock.sendMessage(replyJid, {
                 image: edited,
@@ -785,12 +861,16 @@ async function start() {
             mediaBuffer = await downloadMedia(m.documentMessage, "document");
             mediaType = "image";
             const caption = m.documentMessage.caption || "";
-            const editCmd = detectImageCommand(caption);
+            
+            let editCmd = detectImageCommand(caption);
+            if (!editCmd && caption) {
+              editCmd = await detectImageIntentAI(caption);
+            }
 
             if (editCmd && mediaBuffer) {
               try {
                 await sock.sendPresenceUpdate("composing", replyJid);
-                await sock.sendMessage(replyJid, { text: "🎨 Retouche en cours (qualité originale)…" });
+                await sock.sendMessage(replyJid, { text: `🎨 Retouche *${editCmd}* en cours (qualité originale)…` });
                 const edited = await processImage(mediaBuffer, editCmd);
                 await sock.sendMessage(replyJid, {
                   image: edited,
@@ -825,7 +905,7 @@ async function start() {
           const t = text.toLowerCase().trim();
           if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
             await sock.sendMessage(replyJid, {
-              text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).`
+              text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma (Teal & Orange)\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).`
             });
             continue;
           }
