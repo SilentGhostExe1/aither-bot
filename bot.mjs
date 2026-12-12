@@ -643,4 +643,4 @@ async function processSingleMessage(sock, msg) {
   } catch (e) { console.error("Erreur processSingleMessage :", e.message, e.stack); }
 }
 
-start();
+start(); 
