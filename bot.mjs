@@ -148,6 +148,8 @@ function savePending() {
   } catch (e) { console.error("Erreur save pending:", e.message); }
 }
 function addPending(jid, text, mediaType = null) {
+  // Désactivé : on ne met plus les messages en attente pendant une panne
+  return;
   PENDING = PENDING.filter(p => p.jid !== jid);
   PENDING.push({ jid, text, mediaType, at: new Date().toISOString() });
   savePending();
@@ -637,6 +639,31 @@ async function processPending(sock) {
   IS_PROCESSING_PENDING = false;
 }
 
+// ===== ANNONCE UNIQUE : PROBLÈME WHATSAPP RÉSOLU =====
+const OUTAGE_ANNOUNCEMENT = "Bonjour 👋 Nous avons rencontré un problème avec WhatsApp ces derniers temps. L'équipe AITHER Intelligence l'a corrigé : tout fonctionne de nouveau normalement. Merci de votre patience !";
+let IS_ANNOUNCING = false;
+async function announceOutageFixed(sock) {
+  if (IS_ANNOUNCING || STATS.outageAnnouncementSentAt) return;
+  IS_ANNOUNCING = true;
+  STATS.outageAnnouncementSentAt = new Date().toISOString();
+  saveStats();
+  const numbers = Object.keys(STATS.users?.whatsapp || {}).filter(n => /^\d{6,}$/.test(n));
+  console.log("📣 Annonce envoyée à", numbers.length, "utilisateurs WhatsApp");
+  let ok = 0, fail = 0;
+  for (const n of numbers) {
+    try {
+      await sock.sendMessage(n + "@s.whatsapp.net", { text: OUTAGE_ANNOUNCEMENT });
+      ok++;
+    } catch (e) {
+      fail++;
+      console.error("❌ Annonce échec pour", n, e.message);
+    }
+    await new Promise(r => setTimeout(r, 3000));
+  }
+  console.log("📣 Annonce terminée | ok:", ok, "| échecs:", fail);
+  IS_ANNOUNCING = false;
+}
+
 async function downloadMedia(msgContent, type) {
   try {
     console.log("[DOWNLOAD] Début:", type);
@@ -697,7 +724,7 @@ async function start() {
       RETRY_COUNT = 0;
       STATS.whatsappStatus = "online";
       saveStats();
-      setTimeout(() => processPending(sock), 5000);
+      setTimeout(() => announceOutageFixed(sock), 10000);
     }
     if (connection === "close") {
       STATS.whatsappStatus = "offline";
