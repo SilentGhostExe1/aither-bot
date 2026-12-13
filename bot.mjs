@@ -11,11 +11,46 @@ import fs from "fs";
 import path from "path";
 import sharp from "sharp";
 
+// ===== MODE ANTI-BAN =====
+// Actif par défaut ; mettre ANTI_BAN_MODE=false dans Railway pour le désactiver
+const ANTI_BAN_MODE = process.env.ANTI_BAN_MODE !== "false";
+const SEND_DELAY_MIN_MS = 8000;
+const SEND_DELAY_MAX_MS = 15000;
+const PENDING_DELAY_MS = 30000;
+const PENDING_MAX_KEPT = 5;
+const PENDING_MAX_PER_HOUR = 5;
+const HOUR_MS = 60 * 60 * 1000;
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+let sendChain = Promise.resolve();
+let lastSendAt = 0;
+// Envois sérialisés (un seul à la fois) : 8 à 15 s aléatoires avant chaque envoi,
+// et jamais moins de 8 s après le précédent.
+function sendMessageSafe(sock, jid, content) {
+  const run = async () => {
+    if (ANTI_BAN_MODE) {
+      await sleep(SEND_DELAY_MIN_MS + Math.random() * (SEND_DELAY_MAX_MS - SEND_DELAY_MIN_MS));
+      const sinceLast = Date.now() - lastSendAt;
+      if (sinceLast < SEND_DELAY_MIN_MS) await sleep(SEND_DELAY_MIN_MS - sinceLast);
+    }
+    try {
+      return await sock.sendMessage(jid, content);
+    } finally {
+      lastSendAt = Date.now();
+    }
+  };
+  const p = sendChain.then(run, run);
+  sendChain = p.catch(() => {});
+  return p;
+}
+
 // ===== PERSISTANCE RAILWAY VOLUME =====
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const AUTH_DIR = path.join(DATA_DIR, "auth");
 const STATS_FILE = path.join(DATA_DIR, "stats.json");
 const PENDING_FILE = path.join(DATA_DIR, "pending.json");
+const PENDING_SENT_FILE = path.join(DATA_DIR, "pending-sent.json");
 
 let USE_DATA_DIR = DATA_DIR;
 try {
@@ -27,6 +62,7 @@ try {
 const FINAL_AUTH_DIR = USE_DATA_DIR === "." ? "auth" : AUTH_DIR;
 const FINAL_STATS_FILE = USE_DATA_DIR === "." ? "stats.json" : STATS_FILE;
 const FINAL_PENDING_FILE = USE_DATA_DIR === "." ? "pending.json" : PENDING_FILE;
+const FINAL_PENDING_SENT_FILE = USE_DATA_DIR === "." ? "pending-sent.json" : PENDING_SENT_FILE;
 
 if (process.env.RESET_AUTH === "true") {
   try {
@@ -190,6 +226,33 @@ function loadPending() {
   } catch (e) { console.error("Erreur load pending:", e.message); }
   console.log("📩 Pending restaurés:", PENDING.length);
 }
+// Garde seulement les PENDING_MAX_KEPT plus récents, supprime les autres
+function trimPending() {
+  if (PENDING.length > PENDING_MAX_KEPT) {
+    PENDING.sort((a, b) => new Date(a.at) - new Date(b.at));
+    const dropped = PENDING.length - PENDING_MAX_KEPT;
+    PENDING = PENDING.slice(-PENDING_MAX_KEPT);
+    console.log("🧹 Pending: " + dropped + " anciens supprimés, " + PENDING_MAX_KEPT + " plus récents gardés");
+  }
+}
+// Horodatages des PENDING envoyés (persistés : le quota horaire survit à un redémarrage)
+let PENDING_SENT_TIMES = [];
+function loadPendingSent() {
+  try {
+    if (fs.existsSync(FINAL_PENDING_SENT_FILE)) {
+      const l = JSON.parse(fs.readFileSync(FINAL_PENDING_SENT_FILE, "utf8"));
+      if (Array.isArray(l)) PENDING_SENT_TIMES = l.filter(t => Number.isFinite(t));
+    }
+  } catch {}
+}
+function savePendingSent() {
+  try { fs.writeFileSync(FINAL_PENDING_SENT_FILE, JSON.stringify(PENDING_SENT_TIMES)); } catch {}
+}
+function pendingSentLastHour() {
+  const cutoff = Date.now() - HOUR_MS;
+  PENDING_SENT_TIMES = PENDING_SENT_TIMES.filter(t => t > cutoff);
+  return PENDING_SENT_TIMES;
+}
 function savePending() {
   try {
     fs.mkdirSync(path.dirname(FINAL_PENDING_FILE), { recursive: true });
@@ -201,10 +264,24 @@ function addPending(jid, text, mediaType = null) {
   return;
   PENDING = PENDING.filter(p => p.jid !== jid);
   PENDING.push({ jid, text, mediaType, at: new Date().toISOString() });
+  trimPending();
   savePending();
   console.log("📩 Message mis en attente pour", jid, ":", text.slice(0, 60));
 }
 loadPending();
+loadPendingSent();
+// Par défaut = ANTI_BAN_MODE ; CLEAR_PENDING_ON_START=false/true dans Railway l'emporte
+const CLEAR_PENDING_ON_START = process.env.CLEAR_PENDING_ON_START !== undefined
+  ? process.env.CLEAR_PENDING_ON_START === "true"
+  : ANTI_BAN_MODE;
+if (CLEAR_PENDING_ON_START) {
+  PENDING = [];
+  savePending();
+  console.log("🧹 CLEAR_PENDING_ON_START actif : PENDING effacé, aucun message envoyé");
+} else if (PENDING.length > PENDING_MAX_KEPT) {
+  trimPending();
+  savePending();
+}
 
 let STATS = {
   whatsappToday: 0, appToday: 0, totalMessages: 0, suspects: 0,
@@ -383,7 +460,8 @@ server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
 async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
   const prevHistory = histories.get(jid) || [];
-  const isFirstMessage = prevHistory.length === 0;
+  // Pas de message de bienvenue pour un vocal / image / document / vidéo
+  const isFirstMessage = prevHistory.length === 0 && !mediaType;
   const recent = [...prevHistory, { role: "user", content: text }].slice(-10);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
@@ -410,31 +488,51 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
 async function processPending(sock) {
   if (IS_PROCESSING_PENDING || PENDING.length === 0) return;
   IS_PROCESSING_PENDING = true;
-  console.log("🔄 Retour de panne :", PENDING.length, "messages en attente");
-  const toProcess = [...PENDING]; PENDING = []; savePending();
-  for (const item of toProcess) {
-    try {
-      const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
-      const result = await askAither(item.jid, returnPrompt, null, null);
-      await sock.sendMessage(item.jid, { text: result.reply });
-      if (result.imageUrl) {
-        await new Promise(r => setTimeout(r, 1000));
-        try {
-          if (result.imageUrl.startsWith("http")) await sock.sendMessage(item.jid, { image: { url: result.imageUrl }, caption: result.imageCaption });
-          else if (result.imageUrl.startsWith("data:image")) { const buf = Buffer.from(result.imageUrl.split(",")[1], "base64"); await sock.sendMessage(item.jid, { image: buf, caption: result.imageCaption }); }
-        } catch {}
+  try {
+    trimPending();
+    savePending();
+    console.log("🔄 Retour de panne :", PENDING.length, "messages en attente (1 seul à la fois, 30 s entre chaque)");
+    let first = true;
+    while (PENDING.length > 0) {
+      const sentRecent = pendingSentLastHour();
+      if (sentRecent.length >= PENDING_MAX_PER_HOUR) {
+        const retryIn = Math.max(sentRecent[0] + HOUR_MS - Date.now(), 60000) + 1000;
+        console.log("⏸️ Quota PENDING/heure atteint (" + PENDING_MAX_PER_HOUR + "), reprise dans", Math.round(retryIn / 60000), "min");
+        setTimeout(() => processPending(sock), retryIn);
+        break;
       }
-      console.log("✅ Message de retour envoyé à", item.jid);
-      await new Promise(r => setTimeout(r, 2000));
-    } catch (e) { console.error("❌ Échec retour pour", item.jid, e.message); PENDING.push(item); savePending(); }
+      if (!first) await sleep(PENDING_DELAY_MS);
+      first = false;
+      const item = PENDING[0];
+      PENDING = PENDING.slice(1); // retiré avant l'envoi : jamais d'envoi en double
+      savePending();
+      try {
+        const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
+        const result = await askAither(item.jid, returnPrompt, null, null);
+        await sendMessageSafe(sock, item.jid, { text: result.reply });
+        PENDING_SENT_TIMES.push(Date.now());
+        savePendingSent();
+        if (result.imageUrl) {
+          try {
+            if (result.imageUrl.startsWith("http")) await sendMessageSafe(sock, item.jid, { image: { url: result.imageUrl }, caption: result.imageCaption });
+            else if (result.imageUrl.startsWith("data:image")) { const buf = Buffer.from(result.imageUrl.split(",")[1], "base64"); await sendMessageSafe(sock, item.jid, { image: buf, caption: result.imageCaption }); }
+          } catch {}
+        }
+        console.log("✅ Message de retour envoyé à", item.jid);
+      } catch (e) {
+        console.error("❌ Échec retour pour", item.jid, e.message, "- abandonné (pas de retry en boucle)");
+      }
+    }
+  } finally {
+    IS_PROCESSING_PENDING = false;
   }
-  IS_PROCESSING_PENDING = false;
 }
 
 // ===== ANNONCE UNIQUE : PROBLÈME WHATSAPP RÉSOLU =====
 const OUTAGE_ANNOUNCEMENT = "Bonjour 👋 Nous avons rencontré un problème avec WhatsApp ces derniers temps. L'équipe AITHER Intelligence l'a corrigé : tout fonctionne de nouveau normalement. Merci de votre patience !";
 let IS_ANNOUNCING = false;
 async function announceOutageFixed(sock) {
+  if (ANTI_BAN_MODE) { console.log("🛡️ ANTI_BAN_MODE : annonce de masse désactivée"); return; }
   if (IS_ANNOUNCING || STATS.outageAnnouncementSentAt) return;
   IS_ANNOUNCING = true;
   STATS.outageAnnouncementSentAt = new Date().toISOString();
@@ -444,7 +542,7 @@ async function announceOutageFixed(sock) {
   let ok = 0, fail = 0;
   for (const n of numbers) {
     try {
-      await sock.sendMessage(n + "@s.whatsapp.net", { text: OUTAGE_ANNOUNCEMENT });
+      await sendMessageSafe(sock, n + "@s.whatsapp.net", { text: OUTAGE_ANNOUNCEMENT });
       ok++;
     } catch (e) {
       fail++;
@@ -546,7 +644,7 @@ async function processSingleMessage(sock, msg) {
       text = "Transcris ce vocal et réponds à ce que la personne dit";
       console.log("🎤 Vocal téléchargé, taille:", mediaBuffer?.length);
       if (!mediaBuffer) {
-        await sock.sendMessage(replyJid, { text: "❌ Je n'ai pas pu télécharger ton vocal. Renvoie-le stp." });
+        await sendMessageSafe(sock, replyJid, { text: "❌ Je n'ai pas pu télécharger ton vocal. Renvoie-le stp." });
         return;
       }
     }
@@ -560,11 +658,11 @@ async function processSingleMessage(sock, msg) {
       if (editCmd && mediaBuffer) {
         try {
           await sock.sendPresenceUpdate("composing", replyJid);
-          await sock.sendMessage(replyJid, { text: `🎨 Retouche *${editCmd}* en cours…` });
+          await sendMessageSafe(sock, replyJid, { text: `🎨 Retouche *${editCmd}* en cours…` });
           const edited = await processImage(mediaBuffer, editCmd);
-          await sock.sendMessage(replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence\n💡 Pour une qualité max, envoie ta photo en *Document* (📎).` });
+          await sendMessageSafe(sock, replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence\n💡 Pour une qualité max, envoie ta photo en *Document* (📎).` });
           addStat('whatsapp', false, `[IMAGE EDIT: ${editCmd}]`, null); return;
-        } catch (e) { console.error("❌ Retouche erreur:", e.message); await sock.sendMessage(replyJid, { text: "❌ Retouche impossible. Réessaie avec une autre photo." }); return; }
+        } catch (e) { console.error("❌ Retouche erreur:", e.message); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie avec une autre photo." }); return; }
       }
       text = caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
       console.log("🖼️ Image reçue (analyse IA), taille:", mediaBuffer?.length);
@@ -582,11 +680,11 @@ async function processSingleMessage(sock, msg) {
         if (editCmd && mediaBuffer) {
           try {
             await sock.sendPresenceUpdate("composing", replyJid);
-            await sock.sendMessage(replyJid, { text: `🎨 Retouche *${editCmd}* en cours (qualité originale)…` });
+            await sendMessageSafe(sock, replyJid, { text: `🎨 Retouche *${editCmd}* en cours (qualité originale)…` });
             const edited = await processImage(mediaBuffer, editCmd);
-            await sock.sendMessage(replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence` });
+            await sendMessageSafe(sock, replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence` });
             addStat('whatsapp', false, `[IMAGE EDIT DOC: ${editCmd}]`, null); return;
-          } catch (e) { console.error("❌ Retouche doc erreur:", e.message); await sock.sendMessage(replyJid, { text: "❌ Retouche impossible. Réessaie." }); return; }
+          } catch (e) { console.error("❌ Retouche doc erreur:", e.message); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie." }); return; }
         }
         text = caption || "Décris en détail ce que tu vois sur cette image et réponds en court";
       } else {
@@ -612,19 +710,16 @@ async function processSingleMessage(sock, msg) {
     if (!m.imageMessage && !m.documentMessage && !m.videoMessage && !m.audioMessage && text) {
       const t = text.toLowerCase().trim();
       if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
-        await sock.sendMessage(replyJid, { text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma (Teal & Orange)\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Pour les modifications (ex: "ajoute une voiture"), envoie la photo avec ta demande en légende.\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).` });
+        await sendMessageSafe(sock, replyJid, { text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma (Teal & Orange)\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Pour les modifications (ex: "ajoute une voiture"), envoie la photo avec ta demande en légende.\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).` });
         return;
       }
     }
 
     if (!text) return;
 
-    // Pas de message de bienvenue pour les vocaux / médias, seulement pour le 1er texte
-    if (isFirstMessage && !m.imageMessage && !m.documentMessage && !m.audioMessage && !m.videoMessage) {
-      const welcomeMsg = getWelcomeMessage(text);
-      await sock.sendMessage(replyJid, { text: welcomeMsg });
-      await new Promise(r => setTimeout(r, 1000));
-    }
+    // Bienvenue seulement pour un 1er message texte (jamais vocal/image/document/vidéo/sticker),
+    // et fusionnée avec la réponse IA dans UN SEUL message (voir plus bas)
+    const welcomeMsg = (isFirstMessage && !mediaType) ? getWelcomeMessage(text) : null;
 
     const MAX_WA_TEXT = 4000;
     if (text.length > MAX_WA_TEXT) {
@@ -652,19 +747,20 @@ async function processSingleMessage(sock, msg) {
     const finalSuspect = mod.suspect || aitherSuspect;
     addStat('whatsapp', finalSuspect, text.trim(), mod);
     try {
-      const sent = await sock.sendMessage(replyJid, { text: reply });
+      const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
+      const sent = await sendMessageSafe(sock, replyJid, { text: finalText });
       console.log("[WA] sendMessage OK vers", replyJid, "id:", sent?.key?.id, "status:", sent?.status);
     } catch (e) { console.error("[WA] sendMessage ÉCHEC:", e.message); throw e; }
     if (imageUrl) {
       console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100), "| caption:", imageCaption);
       await new Promise(r => setTimeout(r, 1000));
       try {
-        if (imageUrl.startsWith("http")) { await sock.sendMessage(replyJid, { image: { url: imageUrl }, caption: imageCaption }); console.log("✅ Image envoyée"); }
-        else if (imageUrl.startsWith("data:image")) { const base64 = imageUrl.split(",")[1]; const buf = Buffer.from(base64, "base64"); await sock.sendMessage(replyJid, { image: buf, caption: imageCaption }); console.log("✅ Image base64 envoyée"); }
+        if (imageUrl.startsWith("http")) { await sendMessageSafe(sock, replyJid, { image: { url: imageUrl }, caption: imageCaption }); console.log("✅ Image envoyée"); }
+        else if (imageUrl.startsWith("data:image")) { const base64 = imageUrl.split(",")[1]; const buf = Buffer.from(base64, "base64"); await sendMessageSafe(sock, replyJid, { image: buf, caption: imageCaption }); console.log("✅ Image base64 envoyée"); }
       } catch (e) {
         console.error("❌ Erreur envoi image:", e.message);
-        if (imageUrl.startsWith("http")) await sock.sendMessage(replyJid, { text: `🖼️ Voici ton image, clique dessus :\n${imageUrl}` });
-        else await sock.sendMessage(replyJid, { text: `Désolé, l'image n'a pas pu s'envoyer. Réessaie.` });
+        if (imageUrl.startsWith("http")) await sendMessageSafe(sock, replyJid, { text: `🖼️ Voici ton image, clique dessus :\n${imageUrl}` });
+        else await sendMessageSafe(sock, replyJid, { text: `Désolé, l'image n'a pas pu s'envoyer. Réessaie.` });
       }
     }
   } catch (e) { console.error("Erreur processSingleMessage :", e.message, e.stack); }
