@@ -140,6 +140,101 @@ const histories = new Map();
 const userTimeouts = new Map();
 const userBuffers = new Map();
 
+// ===== MEMWA PÈMANAN - BOT LA SONJE NON AK TOUT BAGAY - TÈKS + VOCAL =====
+const MEMORY_FILE = USE_DATA_DIR === "." ? "memory.json" : path.join(DATA_DIR, "memory.json");
+let USER_MEMORY = {};
+try {
+  if (fs.existsSync(MEMORY_FILE)) {
+    USER_MEMORY = JSON.parse(fs.readFileSync(MEMORY_FILE, "utf8"));
+    console.log("🧠 Memwa restore:", Object.keys(USER_MEMORY).length, "itilizatè");
+  }
+} catch { USER_MEMORY = {}; }
+
+function saveMemory() {
+  try {
+    fs.mkdirSync(path.dirname(MEMORY_FILE), { recursive: true });
+    fs.writeFileSync(MEMORY_FILE, JSON.stringify(USER_MEMORY));
+  } catch (e) { console.log("Save memory fail:", e.message); }
+}
+
+function getUserMemory(jid) {
+  if (!USER_MEMORY[jid]) USER_MEMORY[jid] = { name: null, facts: [], firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), msgCount: 0 };
+  return USER_MEMORY[jid];
+}
+
+function extractName(text) {
+  if (!text) return null;
+  const t = text.trim();
+  const patterns = [
+    /(?:je m'appelle|je m appelle|mon nom c'est|mon nom est|moi c'est)\s+([A-Za-zÀ-ÿ\- ]{2,25})/i,
+    /(?:mwen rele|mwen se|non mwen se|rele m)\s+([A-Za-zÀ-ÿ\- ]{2,25})/i,
+    /(?:my name is|i am called|call me)\s+([A-Za-zÀ-ÿ\- ]{2,25})/i,
+    /(?:me llamo|mi nombre es|yo soy)\s+([A-Za-zÀ-ÿ\- ]{2,25})/i,
+  ];
+  for (const p of patterns) {
+    const m = t.match(p);
+    if (m) {
+      let name = m[1].trim().split(" ").slice(0, 2).join(" ");
+      name = name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
+      const bad = ["fatigué", "fatigue", "triste", "content", "là", "ici", "la", "un", "une", "toujours", "encore"];
+      if (bad.includes(name.toLowerCase())) continue;
+      return name;
+    }
+  }
+  return null;
+}
+
+function extractFacts(text) {
+  if (!text) return [];
+  const facts = [];
+  const t = text.trim();
+  const factPatterns = [
+    { re: /(?:j'habite à|j habite a|mwen rete|i live in|vivo en)\s+([A-Za-zÀ-ÿ\- ]{2,30})/i, label: "habite à" },
+    { re: /(?:j'aime|mwen renmen|i love|i like|me gusta)\s+([A-Za-zÀ-ÿ\- ]{2,30})/i, label: "aime" },
+    { re: /(?:je travaille|mwen travay|i work as|trabajo como)\s+([A-Za-zÀ-ÿ\- ]{2,30})/i, label: "travaille comme" },
+    { re: /(?:je suis en|mwen nan klas|i am in grade|estoy en)\s+([A-Za-zÀ-ÿ0-9\- ]{2,30})/i, label: "est en" },
+  ];
+  for (const f of factPatterns) {
+    const m = t.match(f.re);
+    if (m) facts.push(`${f.label} ${m[1].trim()}`);
+  }
+  return facts;
+}
+
+function updateUserMemory(jid, text) {
+  const mem = getUserMemory(jid);
+  mem.lastSeen = new Date().toISOString();
+  mem.msgCount = (mem.msgCount || 0) + 1;
+  const name = extractName(text);
+  if (name && mem.name !== name) {
+    mem.name = name;
+    console.log(`🧠 Nouvo non pou ${jid}: ${name}`);
+  }
+  const facts = extractFacts(text);
+  for (const f of facts) {
+    if (!mem.facts.includes(f)) mem.facts.push(f);
+  }
+  if (mem.facts.length > 20) mem.facts = mem.facts.slice(-20);
+  saveMemory();
+  return mem;
+}
+
+function getMemoryContext(jid) {
+  const mem = USER_MEMORY[jid];
+  if (!mem) return "";
+  let ctx = "";
+  if (mem.name) ctx += `\n[MEMWA - ITILIZATÈ SA A RELE ${mem.name}. Rele l pa non l pafwa, pa nan chak fraz. Pa janm bliye non l. Si l mande "c'est quoi mon nom / kiyès mwen ye", reponn ${mem.name}.]`;
+  if (mem.facts && mem.facts.length > 0) ctx += `\n[MEMWA - Ou konnen sou li : ${mem.facts.join(", ")}.]`;
+  if (mem.msgCount > 1) ctx += `\n[MEMWA - Se pa premye fwa l pale avè w, li te deja pale ${mem.msgCount} fwa.]`;
+  return ctx;
+}
+
+function shouldForget(text) {
+  if (!text) return false;
+  const t = text.toLowerCase();
+  return t.includes("oublie-moi") || t.includes("oublie moi") || t.includes("bliye m") || t.includes("forget me") || t.includes("efface ma mémoire") || t.includes("efface ma memoire") || t.includes("olvidame");
+}
+
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUSPECT_LOG = 100;
@@ -446,7 +541,9 @@ const server = http.createServer((req, res) => {
         const appUserId = String(parsed.userId || parsed.user || parsed.user_id || "anonymous").trim();
         trackUser('app', appUserId);
         console.log("📱 Message App de", appUserId, ":", text.slice(0, 80));
-        const [modResult, chatResult] = await Promise.allSettled([detectSuspectAI(text), askAither("app-" + appUserId, text)]);
+        const memApp = updateUserMemory("app-" + appUserId, text);
+        const memCtxApp = getMemoryContext("app-" + appUserId);
+        const [modResult, chatResult] = await Promise.allSettled([detectSuspectAI(text), askAither("app-" + appUserId, text, null, null, memCtxApp)]);
         const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text), category: "fallback", severity: 0, reason: "", confidence: null };
         const aitherReply = chatResult.status === "fulfilled" ? chatResult.value.reply : null;
         const aitherSuspect = chatResult.status === "fulfilled" && chatResult.value.suspect;
@@ -466,7 +563,7 @@ const server = http.createServer((req, res) => {
         trackUser('whatsapp', waUserId);
         const mod = await detectSuspectAI(text);
         let isSuspect = mod.suspect;
-        try { const result = await askAither("wa-manual-" + waUserId, text); if (result.suspect) isSuspect = true; } catch {}
+        try { const result = await askAither("wa-manual-" + waUserId, text, null, null, getMemoryContext("wa-manual-" + waUserId)); if (result.suspect) isSuspect = true; } catch {}
         addStat('whatsapp', isSuspect, text, mod);
         return res.end(JSON.stringify({ success: true, suspect: isSuspect, category: mod.category, severity: mod.severity }));
       } catch (e) { return res.end(JSON.stringify({ success: false, error: e.message })); }
@@ -477,7 +574,7 @@ const server = http.createServer((req, res) => {
     const pctApp = total ? Math.round(STATS.appToday / total * 100) : 0;
     const pctWa = total ? 100 - pctApp : 0;
     let userStats; try { userStats = computeUserStats(); } catch { userStats = { totalAppUsers: 0, totalWhatsAppUsers: 0, onlineAppUsers: 0, onlineWhatsAppUsers: 0, newAppToday: 0, newAppWeek: 0, newWhatsAppToday: 0, newWhatsAppWeek: 0 }; }
-    return res.end(JSON.stringify({ success: true, whatsappToday: STATS.whatsappToday, appToday: STATS.appToday, total, pctWa, pctApp, suspects: STATS.suspects, lastSuspect: STATS.lastSuspect, lastSuspectText: STATS.lastSuspectText, lastSuspectCategory: STATS.lastSuspectCategory, lastSuspectSeverity: STATS.lastSuspectSeverity, lastSuspectReason: STATS.lastSuspectReason, lastSuspectSource: STATS.lastSuspectSource, suspectLog: STATS.suspectLog.slice(0, 20), days: STATS.days, whatsappStatus: STATS.whatsappStatus, lastUpdate: STATS.lastUpdate, lastMessageAt: STATS.lastMessageAt, totalAppUsers: userStats.totalAppUsers, totalWhatsAppUsers: userStats.totalWhatsAppUsers, onlineAppUsers: userStats.onlineAppUsers, onlineWhatsAppUsers: userStats.onlineWhatsAppUsers, newAppToday: userStats.newAppToday, newAppWeek: userStats.newAppWeek, newWhatsAppToday: userStats.newWhatsAppToday, newWhatsAppWeek: userStats.newWhatsAppWeek, appOnline: true, whatsappOnline: STATS.whatsappStatus === "online", moderationEnabled: !!MODERATION_API_KEY, pendingCount: PENDING.length }));
+    return res.end(JSON.stringify({ success: true, whatsappToday: STATS.whatsappToday, appToday: STATS.appToday, total, pctWa, pctApp, suspects: STATS.suspects, lastSuspect: STATS.lastSuspect, lastSuspectText: STATS.lastSuspectText, lastSuspectCategory: STATS.lastSuspectCategory, lastSuspectSeverity: STATS.lastSuspectSeverity, lastSuspectReason: STATS.lastSuspectReason, lastSuspectSource: STATS.lastSuspectSource, suspectLog: STATS.suspectLog.slice(0, 20), days: STATS.days, whatsappStatus: STATS.whatsappStatus, lastUpdate: STATS.lastUpdate, lastMessageAt: STATS.lastMessageAt, totalAppUsers: userStats.totalAppUsers, totalWhatsAppUsers: userStats.totalWhatsAppUsers, onlineAppUsers: userStats.onlineAppUsers, onlineWhatsAppUsers: userStats.onlineWhatsAppUsers, newAppToday: userStats.newAppToday, newAppWeek: userStats.newAppWeek, newWhatsAppToday: userStats.newWhatsAppToday, newWhatsAppWeek: userStats.newWhatsAppWeek, appOnline: true, whatsappOnline: STATS.whatsappStatus === "online", moderationEnabled: !!MODERATION_API_KEY, pendingCount: PENDING.length, memoryUsers: Object.keys(USER_MEMORY).length }));
   }
   if (req.url === "/" || req.url === "/health") {
     return res.end(JSON.stringify({ success: true, status: "AITHER BOT EN LIGNE", whatsapp: STATS.whatsappStatus, moderation: MODERATION_API_KEY ? "ia_active" : "local_only", pending: PENDING.length }));
@@ -503,10 +600,11 @@ function cleanAitherReply(raw) {
   }
 }
 
-async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
+async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
-  const recent = [...prevHistory, { role: "user", content: text }].slice(-10);
+  const userTextWithMemory = memoryContext ? text + memoryContext : text;
+  const recent = [...prevHistory, { role: "user", content: userTextWithMemory }].slice(-10);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
   try {
@@ -527,7 +625,8 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
     reply = cleanAitherReply(reply);
     if (data?.provider || data?.imageProvider) console.log("[IMAGE PROVIDER] Vercel a utilisé:", data.provider || data.imageProvider);
     histories.set(jid, [...recent, { role: "assistant", content: reply }]);
-    return { reply, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
+    // ===== MEMWA VOCAL : Vercel voye transcription an tounen =====
+    return { reply, transcription: data?.transcription || null, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally { clearTimeout(timeout); }
 }
 
@@ -555,7 +654,7 @@ async function processPending(sock) {
       try {
         const stopTypingPending = startTyping(sock, item.jid, item.jid);
         const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
-        const result = await askAither(item.jid, returnPrompt, null, null);
+        const result = await askAither(item.jid, returnPrompt, null, null, getMemoryContext(item.jid));
         await stopTypingPending();
         await sendMessageSafe(sock, item.jid, { text: result.reply });
         PENDING_SENT_TIMES.push(Date.now());
@@ -641,7 +740,6 @@ async function start() {
       if (msg.key.fromMe) continue;
       const jid = msg.key.remoteJid;
       if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
-      // ===== 3 TI PWEN YO KOMANSE LA, DEPI MESAJ LA RIVE =====
       const altJidUpsert = msg.key.remoteJidAlt || msg.key.participantAlt;
       const replyJidUpsert = jid.endsWith("@lid") && altJidUpsert && altJidUpsert.endsWith("@s.whatsapp.net") ? altJidUpsert : jid;
       startTyping(sock, jid, replyJidUpsert);
@@ -686,7 +784,6 @@ async function processSingleMessage(sock, msg) {
     const prevHistory = histories.get(jid) || [];
     const isFirstMessage = prevHistory.length === 0;
 
-    // Re-itilize typing ki te komanse nan upsert la, pa kreye yon 2èm
     stopTyping = startTyping(sock, jid, replyJid);
 
     if (m.audioMessage) {
@@ -772,17 +869,31 @@ async function processSingleMessage(sock, msg) {
 
     if (!text) { await stopTyping(); return; }
 
-    const welcomeMsg = (isFirstMessage && !mediaType) ? getWelcomeMessage(text) : null;
+    if (shouldForget(text) && !mediaType) {
+      delete USER_MEMORY[jid];
+      saveMemory();
+      histories.delete(jid);
+      await stopTyping();
+      await sendMessageSafe(sock, replyJid, { text: "Ok, mwen bliye tout sou ou 😅\n\nMemwa ou efase. Si ou vle, di m ankò ki jan ou rele." });
+      return;
+    }
+
+    // ===== MEMWA TÈKS : Pa kenbe placeholder vocal la, se transkripsyon an ki enpòtan =====
+    const isAudioPlaceholder = mediaType === "audio";
+    const mem = isAudioPlaceholder ? getUserMemory(jid) : updateUserMemory(jid, text);
+    const memoryContext = getMemoryContext(jid);
+
+    const welcomeMsg = (isFirstMessage && !mediaType && !mem.name) ? getWelcomeMessage(text) : null;
 
     const MAX_WA_TEXT = 4000;
     if (text.length > MAX_WA_TEXT) {
       console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
       text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus. Réponds à ce début et préviens brièvement l'utilisateur que la fin de son message n'a pas pu être lue.]";
     }
-    console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType);
+    console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non");
     const [modResult, chatResult] = await Promise.allSettled([
-      detectSuspectAI(text.trim()),
-      askAither(jid, text.trim(), mediaBuffer, mediaType)
+      detectSuspectAI(isAudioPlaceholder ? "vocal" : text.trim()),
+      askAither(jid, text.trim(), mediaBuffer, mediaType, memoryContext)
     ]);
     const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
     if (chatResult.status === "rejected") {
@@ -792,13 +903,28 @@ async function processSingleMessage(sock, msg) {
       addStat('whatsapp', mod.suspect || false, text.trim(), mod);
       return;
     }
+    // ===== MEMWA VOCAL - KENBE NON AN NAN TRANSKRIPSYON AN =====
+    const vocalTranscription = chatResult.value.transcription || null;
+    if (mediaType === "audio" && vocalTranscription) {
+      console.log("[MEMWA VOCAL] Transkripsyon:", vocalTranscription.slice(0, 120));
+      if (shouldForget(vocalTranscription)) {
+        delete USER_MEMORY[jid];
+        saveMemory();
+        histories.delete(jid);
+        await stopTyping();
+        await sendMessageSafe(sock, replyJid, { text: "Ok, mwen bliye tout sou ou 😅\n\nMemwa ou efase." });
+        return;
+      }
+      const memVocal = updateUserMemory(jid, vocalTranscription);
+      if (memVocal.name) console.log(`🧠 Non kenbe nan vocal: ${memVocal.name}`);
+    }
     console.log("[WA] Réponse Vercel OK, len:", chatResult.value.reply?.length);
     const reply = chatResult.value.reply;
     const imageUrl = chatResult.value.imageUrl;
     const imageCaption = chatResult.value.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence";
     const aitherSuspect = chatResult.value.suspect;
     const finalSuspect = mod.suspect || aitherSuspect;
-    addStat('whatsapp', finalSuspect, text.trim(), mod);
+    addStat('whatsapp', finalSuspect, vocalTranscription || text.trim(), mod);
     try {
       const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
       await stopTyping();
