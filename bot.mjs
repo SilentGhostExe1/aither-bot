@@ -12,8 +12,6 @@ import path from "path";
 import sharp from "sharp";
 
 // ===== MODE ANTI-BAN - CORRIGÉ : RAPIDE MAIS SÛR =====
-// Avant : 8000-15000ms = 8 à 15s par message = trop long
-// Après : 1200-2200ms = 1.2 à 2.2s = assez pour ne pas se faire ban, mais l'utilisateur n'attend plus
 const ANTI_BAN_MODE = process.env.ANTI_BAN_MODE !== "false";
 const SEND_DELAY_MIN_MS = 1200;
 const SEND_DELAY_MAX_MS = 2200;
@@ -42,6 +40,28 @@ function sendMessageSafe(sock, jid, content) {
   const p = sendChain.then(run, run);
   sendChain = p.catch(() => {});
   return p;
+}
+
+// ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) =====
+// Sa a se pou itilizatè a wè "ap ekri..." pandan AI a ap reflechi
+const typingIntervals = new Map();
+function startTyping(sock, jid) {
+  if (!sock || !jid) return () => {};
+  // Si deja ap ekri pou moun sa a, pa fè 2 fwa
+  if (typingIntervals.has(jid)) return typingIntervals.get(jid).stop;
+  const sendComposing = async () => {
+    try { await sock.sendPresenceUpdate('composing', jid); } catch {}
+  };
+  sendComposing();
+  // WhatsApp efase ... yo apre ~4s, se pou sa nou voye l chak 2.5s pou l rete
+  const interval = setInterval(sendComposing, 2500);
+  const stop = async () => {
+    clearInterval(interval);
+    typingIntervals.delete(jid);
+    try { await sock.sendPresenceUpdate('paused', jid); } catch {}
+  };
+  typingIntervals.set(jid, { interval, stop });
+  return stop;
 }
 
 // ===== PERSISTANCE RAILWAY VOLUME =====
@@ -75,13 +95,10 @@ const BOT_SECRET = process.env.BOT_SECRET;
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
-// ===== CONFIG MODÉRATION IA - CORRIGÉ : modèle qui existe =====
 const MODERATION_API_URL = process.env.MODERATION_API_URL ||
   "https://api.groq.com/openai/v1/chat/completions";
 const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
   process.env.GROQ_API_KEY;
-// AVANT : openai/gpt-oss-20b -> 404 chez Groq
-// APRES : llama-3.1-8b-instant -> existe encore, rapide
 const MODERATION_MODELS = ["llama-3.1-8b-instant"];
 const MODERATION_TIMEOUT_MS = 6000;
 
@@ -455,8 +472,6 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
-// ===== FIX JSON QUI FUIT VERS L'UTILISATEUR =====
-// Si Vercel renvoie {"transcription":..., "isImage":..., "reply": "..."}, on ne garde que reply
 function cleanAitherReply(raw) {
   if (!raw || typeof raw !== "string") return raw;
   let t = raw.trim();
@@ -468,7 +483,6 @@ function cleanAitherReply(raw) {
     if (j.text) return String(j.text).trim();
     return t;
   } catch {
-    // JSON cassé, on essaie d'extraire "reply": "..."
     const m = t.match(/"reply"\s*:\s*"([\s\S]*?)"\s*[,}]/);
     if (m) return m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"');
     return t;
@@ -494,11 +508,9 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
     const response = await fetch(AITHER_URL, { method: "POST", headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET }, body: JSON.stringify(body), signal: controller.signal });
     if (!response.ok) throw new Error("AITHER " + response.status);
     const data = await response.json();
-    // FIX : Vercel peut renvoyer reply qui est lui-même du JSON
     let reply = data?.reply?.trim();
     if (!reply) throw new Error("Réponse vide");
     reply = cleanAitherReply(reply);
-    // Log du provider image si Vercel le renvoie, pour voir si c'est Pollinations
     if (data?.provider || data?.imageProvider) console.log("[IMAGE PROVIDER] Vercel a utilisé:", data.provider || data.imageProvider);
     histories.set(jid, [...recent, { role: "assistant", content: reply }]);
     return { reply, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
@@ -527,8 +539,10 @@ async function processPending(sock) {
       PENDING = PENDING.slice(1);
       savePending();
       try {
+        const stopTypingPending = startTyping(sock, item.jid);
         const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
         const result = await askAither(item.jid, returnPrompt, null, null);
+        await stopTypingPending();
         await sendMessageSafe(sock, item.jid, { text: result.reply });
         PENDING_SENT_TIMES.push(Date.now());
         savePendingSent();
@@ -639,6 +653,7 @@ function unwrapMessage(msg) {
 }
 
 async function processSingleMessage(sock, msg) {
+  let stopTyping = () => {};
   try {
     const jid = msg.key.remoteJid;
     const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
@@ -653,6 +668,9 @@ async function processSingleMessage(sock, msg) {
     const prevHistory = histories.get(jid) || [];
     const isFirstMessage = prevHistory.length === 0;
 
+    // ===== 3 TI PWEN YO - LI KOMANSE EKRI DEPI LA =====
+    stopTyping = startTyping(sock, replyJid);
+
     if (m.audioMessage) {
       const audioMsg = m.audioMessage;
       console.log("🎤 Vocal détecté, ptt:", audioMsg.ptt, "mimetype:", audioMsg.mimetype, "seconds:", audioMsg.seconds);
@@ -661,6 +679,7 @@ async function processSingleMessage(sock, msg) {
       text = "Transcris ce vocal et réponds à ce que la personne dit";
       console.log("🎤 Vocal téléchargé, taille:", mediaBuffer?.length);
       if (!mediaBuffer) {
+        await stopTyping();
         await sendMessageSafe(sock, replyJid, { text: "❌ Je n'ai pas pu télécharger ton vocal. Renvoie-le stp." });
         return;
       }
@@ -674,12 +693,12 @@ async function processSingleMessage(sock, msg) {
       if (!editCmd && caption && detectEditIntent(caption)) console.log("[EDIT INTENT] Demande d'édition détectée:", caption.slice(0, 80));
       if (editCmd && mediaBuffer) {
         try {
-          await sock.sendPresenceUpdate("composing", replyJid);
           await sendMessageSafe(sock, replyJid, { text: `🎨 Retouche *${editCmd}* en cours…` });
           const edited = await processImage(mediaBuffer, editCmd);
+          await stopTyping();
           await sendMessageSafe(sock, replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence\n💡 Pour une qualité max, envoie ta photo en *Document* (📎).` });
           addStat('whatsapp', false, `[IMAGE EDIT: ${editCmd}]`, null); return;
-        } catch (e) { console.error("❌ Retouche erreur:", e.message); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie avec une autre photo." }); return; }
+        } catch (e) { console.error("❌ Retouche erreur:", e.message); await stopTyping(); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie avec une autre photo." }); return; }
       }
       text = caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
       console.log("🖼️ Image reçue (analyse IA), taille:", mediaBuffer?.length);
@@ -696,12 +715,12 @@ async function processSingleMessage(sock, msg) {
         if (!editCmd && caption) editCmd = await detectImageIntentAI(caption);
         if (editCmd && mediaBuffer) {
           try {
-            await sock.sendPresenceUpdate("composing", replyJid);
             await sendMessageSafe(sock, replyJid, { text: `🎨 Retouche *${editCmd}* en cours (qualité originale)…` });
             const edited = await processImage(mediaBuffer, editCmd);
+            await stopTyping();
             await sendMessageSafe(sock, replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence` });
             addStat('whatsapp', false, `[IMAGE EDIT DOC: ${editCmd}]`, null); return;
-          } catch (e) { console.error("❌ Retouche doc erreur:", e.message); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie." }); return; }
+          } catch (e) { console.error("❌ Retouche doc erreur:", e.message); await stopTyping(); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie." }); return; }
         }
         text = caption || "Décris en détail ce que tu vois sur cette image et réponds en court";
       } else {
@@ -727,12 +746,13 @@ async function processSingleMessage(sock, msg) {
     if (!m.imageMessage && !m.documentMessage && !m.videoMessage && !m.audioMessage && text) {
       const t = text.toLowerCase().trim();
       if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
+        await stopTyping();
         await sendMessageSafe(sock, replyJid, { text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma (Teal & Orange)\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Pour les modifications (ex: "ajoute une voiture"), envoie la photo avec ta demande en légende.\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).` });
         return;
       }
     }
 
-    if (!text) return;
+    if (!text) { await stopTyping(); return; }
 
     const welcomeMsg = (isFirstMessage && !mediaType) ? getWelcomeMessage(text) : null;
 
@@ -742,7 +762,6 @@ async function processSingleMessage(sock, msg) {
       text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus. Réponds à ce début et préviens brièvement l'utilisateur que la fin de son message n'a pas pu être lue.]";
     }
     console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType);
-    await sock.sendPresenceUpdate("composing", replyJid);
     const [modResult, chatResult] = await Promise.allSettled([
       detectSuspectAI(text.trim()),
       askAither(jid, text.trim(), mediaBuffer, mediaType)
@@ -750,6 +769,7 @@ async function processSingleMessage(sock, msg) {
     const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
     if (chatResult.status === "rejected") {
       console.log("⚠️ askAither échoué, message mis en attente pour retour de panne:", chatResult.reason?.message);
+      await stopTyping();
       addPending(jid, text.trim(), mediaType);
       addStat('whatsapp', mod.suspect || false, text.trim(), mod);
       return;
@@ -763,22 +783,26 @@ async function processSingleMessage(sock, msg) {
     addStat('whatsapp', finalSuspect, text.trim(), mod);
     try {
       const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
+      // On arrête les ... juste avant d'envoyer, comme un vrai humain qui finit d'écrire
+      await stopTyping();
       const sent = await sendMessageSafe(sock, replyJid, { text: finalText });
       console.log("[WA] sendMessage OK vers", replyJid, "id:", sent?.key?.id, "status:", sent?.status);
     } catch (e) { console.error("[WA] sendMessage ÉCHEC:", e.message); throw e; }
     if (imageUrl) {
       console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100), "| caption:", imageCaption);
+      const stopTypingImg = startTyping(sock, replyJid);
       await new Promise(r => setTimeout(r, 1000));
       try {
-        if (imageUrl.startsWith("http")) { await sendMessageSafe(sock, replyJid, { image: { url: imageUrl }, caption: imageCaption }); console.log("✅ Image envoyée"); }
-        else if (imageUrl.startsWith("data:image")) { const base64 = imageUrl.split(",")[1]; const buf = Buffer.from(base64, "base64"); await sendMessageSafe(sock, replyJid, { image: buf, caption: imageCaption }); console.log("✅ Image base64 envoyée"); }
+        if (imageUrl.startsWith("http")) { await stopTypingImg(); await sendMessageSafe(sock, replyJid, { image: { url: imageUrl }, caption: imageCaption }); console.log("✅ Image envoyée"); }
+        else if (imageUrl.startsWith("data:image")) { const base64 = imageUrl.split(",")[1]; const buf = Buffer.from(base64, "base64"); await stopTypingImg(); await sendMessageSafe(sock, replyJid, { image: buf, caption: imageCaption }); console.log("✅ Image base64 envoyée"); }
       } catch (e) {
+        await stopTypingImg();
         console.error("❌ Erreur envoi image:", e.message);
         if (imageUrl.startsWith("http")) await sendMessageSafe(sock, replyJid, { text: `🖼️ Voici ton image, clique dessus :\n${imageUrl}` });
         else await sendMessageSafe(sock, replyJid, { text: `Désolé, l'image n'a pas pu s'envoyer. Réessaie.` });
       }
     }
-  } catch (e) { console.error("Erreur processSingleMessage :", e.message, e.stack); }
+  } catch (e) { console.error("Erreur processSingleMessage :", e.message, e.stack); await stopTyping(); }
 }
 
 start();
