@@ -140,7 +140,7 @@ const histories = new Map();
 const userTimeouts = new Map();
 const userBuffers = new Map();
 
-// ===== MEMWA PÈMANAN - BOT LA SONJE NON AK TOUT BAGAY - TÈKS + VOCAL =====
+// ===== MEMWA PÈMANAN - BOT LA SONJE NON + FOTO + TOUT BAGAY - TÈKS + VOCAL + FOTO =====
 const MEMORY_FILE = USE_DATA_DIR === "." ? "memory.json" : path.join(DATA_DIR, "memory.json");
 let USER_MEMORY = {};
 try {
@@ -158,7 +158,8 @@ function saveMemory() {
 }
 
 function getUserMemory(jid) {
-  if (!USER_MEMORY[jid]) USER_MEMORY[jid] = { name: null, facts: [], firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), msgCount: 0 };
+  if (!USER_MEMORY[jid]) USER_MEMORY[jid] = { name: null, facts: [], photoHistory: [], firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), msgCount: 0 };
+  if (!USER_MEMORY[jid].photoHistory) USER_MEMORY[jid].photoHistory = [];
   return USER_MEMORY[jid];
 }
 
@@ -219,6 +220,34 @@ function updateUserMemory(jid, text) {
   return mem;
 }
 
+// ===== MEMWA FOTO - SONJE SA KI TE SOU FOTO A + SA KI TE EKRI SOU LI =====
+function savePhotoMemory(jid, photoMemory, caption) {
+  if (!photoMemory && !caption) return;
+  const mem = getUserMemory(jid);
+  const entry = {
+    at: new Date().toISOString(),
+    caption: caption || "",
+    description: (photoMemory || "").slice(0, 1200)
+  };
+  if (!mem.photoHistory) mem.photoHistory = [];
+  mem.photoHistory.push(entry);
+  if (mem.photoHistory.length > 3) mem.photoHistory = mem.photoHistory.slice(-3);
+  mem.lastPhoto = entry;
+  saveMemory();
+  console.log(`🖼️ Foto sonje pou ${jid}:`, (photoMemory || "").slice(0, 100));
+}
+
+function getPhotoMemoryContext(jid) {
+  const mem = USER_MEMORY[jid];
+  if (!mem || !mem.photoHistory || mem.photoHistory.length === 0) return "";
+  let ctx = `\n[MEMWA FOTO - ITILIZATÈ A TE VOYE FOTO SA YO AVAN, OU DWE SONJE YO :]`;
+  mem.photoHistory.forEach((p, i) => {
+    ctx += `\nFoto ${i+1} (${p.at}) - Caption itilizatè a te ekri: "${p.caption}" - Sa ou te wè sou li + tèks ki te ekri sou li: ${p.description}`;
+  });
+  ctx += `\n[SI ITILIZATÈ A MANDE "sa ki te sou foto a" / "kisa foto a te di" / "sa ki te ekri sou foto a" / "konbyen ... te koute sou foto a" / "ou sonje foto m te voye a", REPONN AK ENFÒMASYON SA YO, PA DI OU PA SONJE. Pa di "voye l ankò" sof si li mande yon NOUVO foto. Si li mande yon detay ki nan foto a, chèche l nan deskripsyon an.]`;
+  return ctx;
+}
+
 function getMemoryContext(jid) {
   const mem = USER_MEMORY[jid];
   if (!mem) return "";
@@ -226,6 +255,7 @@ function getMemoryContext(jid) {
   if (mem.name) ctx += `\n[MEMWA - ITILIZATÈ SA A RELE ${mem.name}. Rele l pa non l pafwa, pa nan chak fraz. Pa janm bliye non l. Si l mande "c'est quoi mon nom / kiyès mwen ye", reponn ${mem.name}.]`;
   if (mem.facts && mem.facts.length > 0) ctx += `\n[MEMWA - Ou konnen sou li : ${mem.facts.join(", ")}.]`;
   if (mem.msgCount > 1) ctx += `\n[MEMWA - Se pa premye fwa l pale avè w, li te deja pale ${mem.msgCount} fwa.]`;
+  ctx += getPhotoMemoryContext(jid);
   return ctx;
 }
 
@@ -385,7 +415,6 @@ function savePending() {
   } catch (e) { console.error("Erreur save pending:", e.message); }
 }
 function addPending(jid, text, mediaType = null) {
-  return;
   PENDING = PENDING.filter(p => p.jid !== jid);
   PENDING.push({ jid, text, mediaType, at: new Date().toISOString() });
   trimPending();
@@ -625,8 +654,7 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
     reply = cleanAitherReply(reply);
     if (data?.provider || data?.imageProvider) console.log("[IMAGE PROVIDER] Vercel a utilisé:", data.provider || data.imageProvider);
     histories.set(jid, [...recent, { role: "assistant", content: reply }]);
-    // ===== MEMWA VOCAL : Vercel voye transcription an tounen =====
-    return { reply, transcription: data?.transcription || null, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
+    return { reply, transcription: data?.transcription || null, photoMemory: data?.photoMemory || null, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally { clearTimeout(timeout); }
 }
 
@@ -781,6 +809,7 @@ async function processSingleMessage(sock, msg) {
     let text = m.conversation || m.extendedTextMessage?.text || "";
     let mediaBuffer = null;
     let mediaType = null;
+    let originalCaption = "";
     const prevHistory = histories.get(jid) || [];
     const isFirstMessage = prevHistory.length === 0;
 
@@ -803,6 +832,7 @@ async function processSingleMessage(sock, msg) {
       mediaBuffer = await downloadMedia(m.imageMessage, "image");
       mediaType = "image";
       const caption = m.imageMessage.caption || "";
+      originalCaption = caption;
       let editCmd = detectImageCommand(caption);
       if (!editCmd && caption) editCmd = await detectImageIntentAI(caption);
       if (!editCmd && caption && detectEditIntent(caption)) console.log("[EDIT INTENT] Demande d'édition détectée:", caption.slice(0, 80));
@@ -826,6 +856,7 @@ async function processSingleMessage(sock, msg) {
         mediaBuffer = await downloadMedia(m.documentMessage, "document");
         mediaType = "image";
         const caption = m.documentMessage.caption || "";
+        originalCaption = caption;
         let editCmd = detectImageCommand(caption);
         if (!editCmd && caption) editCmd = await detectImageIntentAI(caption);
         if (editCmd && mediaBuffer) {
@@ -841,6 +872,7 @@ async function processSingleMessage(sock, msg) {
       } else {
         mediaBuffer = await downloadMedia(m.documentMessage, "document");
         mediaType = "document";
+        originalCaption = m.documentMessage.caption || "";
         text = m.documentMessage.caption || "Lis ce fichier et résume-le en court";
         console.log("📄 Document reçu");
       }
@@ -854,6 +886,7 @@ async function processSingleMessage(sock, msg) {
     else if (m.stickerMessage) {
       mediaBuffer = await downloadMedia(m.stickerMessage, "image");
       mediaType = "image";
+      originalCaption = "";
       text = "Décris ce sticker en court et réponds de façon amusante";
       console.log("🏷️ Sticker reçu");
     }
@@ -878,7 +911,6 @@ async function processSingleMessage(sock, msg) {
       return;
     }
 
-    // ===== MEMWA TÈKS : Pa kenbe placeholder vocal la, se transkripsyon an ki enpòtan =====
     const isAudioPlaceholder = mediaType === "audio";
     const mem = isAudioPlaceholder ? getUserMemory(jid) : updateUserMemory(jid, text);
     const memoryContext = getMemoryContext(jid);
@@ -897,9 +929,10 @@ async function processSingleMessage(sock, msg) {
     ]);
     const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
     if (chatResult.status === "rejected") {
-      console.log("⚠️ askAither échoué, message mis en attente pour retour de panne:", chatResult.reason?.message);
+      console.log("⚠️ askAither échoué:", chatResult.reason?.message);
       await stopTyping();
       addPending(jid, text.trim(), mediaType);
+      await sendMessageSafe(sock, replyJid, { text: "Mwen te gen yon ti pwoblèm ak sèvè a 😔\n\nVoye mesaj ou a ankò, m ap reponn ou touswit." });
       addStat('whatsapp', mod.suspect || false, text.trim(), mod);
       return;
     }
@@ -918,13 +951,25 @@ async function processSingleMessage(sock, msg) {
       const memVocal = updateUserMemory(jid, vocalTranscription);
       if (memVocal.name) console.log(`🧠 Non kenbe nan vocal: ${memVocal.name}`);
     }
+    // ===== MEMWA FOTO - KENBE SA KI TE SOU FOTO A =====
+    const photoMemory = chatResult.value.photoMemory || null;
+    if ((mediaType === "image" || mediaType === "document") && (photoMemory || chatResult.value.reply)) {
+      const realCaption = originalCaption && !originalCaption.includes("Décris en détail") ? originalCaption : "";
+      const toSave = photoMemory || chatResult.value.reply;
+      savePhotoMemory(jid, toSave, realCaption);
+    }
     console.log("[WA] Réponse Vercel OK, len:", chatResult.value.reply?.length);
-    const reply = chatResult.value.reply;
+    let reply = chatResult.value.reply;
     const imageUrl = chatResult.value.imageUrl;
     const imageCaption = chatResult.value.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence";
     const aitherSuspect = chatResult.value.suspect;
     const finalSuspect = mod.suspect || aitherSuspect;
     addStat('whatsapp', finalSuspect, vocalTranscription || text.trim(), mod);
+    // ===== ANTI-FOTO-FANTOM : Pa di "voilà foto" si pa gen foto =====
+    if ((!imageUrl) && /voilà.*(photo|image|logo|poster|affiche)|voici.*(photo|image|logo|poster)|men.*(foto|imaj|logo)|here.*(photo|image|logo)/i.test(reply)) {
+      console.log("[ANTI-FANTOM] Repons di 'voilà foto' men pa gen foto, nou korije l");
+      reply = `Mwen te eseye fè foto a, men li pa t pase 😔\n\nVoye demann ou an ankò, m ap eseye ankò pou ou.`;
+    }
     try {
       const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
       await stopTyping();
