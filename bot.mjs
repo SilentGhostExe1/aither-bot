@@ -11,12 +11,13 @@ import fs from "fs";
 import path from "path";
 import sharp from "sharp";
 
-// ===== MODE ANTI-BAN =====
-// Actif par défaut ; mettre ANTI_BAN_MODE=false dans Railway pour le désactiver
+// ===== MODE ANTI-BAN - CORRIGÉ : RAPIDE MAIS SÛR =====
+// Avant : 8000-15000ms = 8 à 15s par message = trop long
+// Après : 1200-2200ms = 1.2 à 2.2s = assez pour ne pas se faire ban, mais l'utilisateur n'attend plus
 const ANTI_BAN_MODE = process.env.ANTI_BAN_MODE !== "false";
-const SEND_DELAY_MIN_MS = 8000;
-const SEND_DELAY_MAX_MS = 15000;
-const PENDING_DELAY_MS = 30000;
+const SEND_DELAY_MIN_MS = 1200;
+const SEND_DELAY_MAX_MS = 2200;
+const PENDING_DELAY_MS = 8000;
 const PENDING_MAX_KEPT = 5;
 const PENDING_MAX_PER_HOUR = 5;
 const HOUR_MS = 60 * 60 * 1000;
@@ -25,8 +26,6 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 let sendChain = Promise.resolve();
 let lastSendAt = 0;
-// Envois sérialisés (un seul à la fois) : 8 à 15 s aléatoires avant chaque envoi,
-// et jamais moins de 8 s après le précédent.
 function sendMessageSafe(sock, jid, content) {
   const run = async () => {
     if (ANTI_BAN_MODE) {
@@ -76,12 +75,14 @@ const BOT_SECRET = process.env.BOT_SECRET;
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
-// ===== CONFIG MODÉRATION IA =====
+// ===== CONFIG MODÉRATION IA - CORRIGÉ : modèle qui existe =====
 const MODERATION_API_URL = process.env.MODERATION_API_URL ||
   "https://api.groq.com/openai/v1/chat/completions";
 const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
   process.env.GROQ_API_KEY;
-const MODERATION_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
+// AVANT : openai/gpt-oss-20b -> 404 chez Groq
+// APRES : llama-3.1-8b-instant -> existe encore, rapide
+const MODERATION_MODELS = ["llama-3.1-8b-instant"];
 const MODERATION_TIMEOUT_MS = 6000;
 
 if (!AITHER_URL || !BOT_SECRET || !PHONE) {
@@ -169,7 +170,7 @@ Réponds UNIQUEMENT en JSON valide, sans markdown :
     const res = await fetch(MODERATION_API_URL, {
       method: "POST",
       headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "openai/gpt-oss-20b", messages: [{ role: "user", content: systemPrompt }], response_format: { type: "json_object" }, temperature: 0, max_tokens: 50 })
+      body: JSON.stringify({ model: "llama-3.1-8b-instant", messages: [{ role: "user", content: systemPrompt }], temperature: 0, max_tokens: 50 })
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -226,7 +227,6 @@ function loadPending() {
   } catch (e) { console.error("Erreur load pending:", e.message); }
   console.log("📩 Pending restaurés:", PENDING.length);
 }
-// Garde seulement les PENDING_MAX_KEPT plus récents, supprime les autres
 function trimPending() {
   if (PENDING.length > PENDING_MAX_KEPT) {
     PENDING.sort((a, b) => new Date(a.at) - new Date(b.at));
@@ -235,7 +235,6 @@ function trimPending() {
     console.log("🧹 Pending: " + dropped + " anciens supprimés, " + PENDING_MAX_KEPT + " plus récents gardés");
   }
 }
-// Horodatages des PENDING envoyés (persistés : le quota horaire survit à un redémarrage)
 let PENDING_SENT_TIMES = [];
 function loadPendingSent() {
   try {
@@ -260,7 +259,6 @@ function savePending() {
   } catch (e) { console.error("Erreur save pending:", e.message); }
 }
 function addPending(jid, text, mediaType = null) {
-  // Désactivé : on ne met plus les messages en attente pendant une panne
   return;
   PENDING = PENDING.filter(p => p.jid !== jid);
   PENDING.push({ jid, text, mediaType, at: new Date().toISOString() });
@@ -270,7 +268,6 @@ function addPending(jid, text, mediaType = null) {
 }
 loadPending();
 loadPendingSent();
-// Par défaut = ANTI_BAN_MODE ; CLEAR_PENDING_ON_START=false/true dans Railway l'emporte
 const CLEAR_PENDING_ON_START = process.env.CLEAR_PENDING_ON_START !== undefined
   ? process.env.CLEAR_PENDING_ON_START === "true"
   : ANTI_BAN_MODE;
@@ -384,7 +381,7 @@ async function detectSuspectAI(text) {
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), MODERATION_TIMEOUT_MS);
-      const res = await fetch(MODERATION_API_URL, { method: "POST", headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" }, body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: text }], response_format: { type: "json_object" }, temperature: 0, max_tokens: 200 }), signal: controller.signal });
+      const res = await fetch(MODERATION_API_URL, { method: "POST", headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" }, body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: text }], temperature: 0, max_tokens: 200 }), signal: controller.signal });
       clearTimeout(timeout);
       if (!res.ok) { console.error("[MODERATION] HTTP", res.status, "model:", model); continue; }
       const data = await res.json();
@@ -458,9 +455,28 @@ const server = http.createServer((req, res) => {
 });
 server.listen(PORT, () => console.log(`📊 Serveur Stats sur port ${PORT}`));
 
+// ===== FIX JSON QUI FUIT VERS L'UTILISATEUR =====
+// Si Vercel renvoie {"transcription":..., "isImage":..., "reply": "..."}, on ne garde que reply
+function cleanAitherReply(raw) {
+  if (!raw || typeof raw !== "string") return raw;
+  let t = raw.trim();
+  if (!t.startsWith("{")) return t;
+  try {
+    const j = JSON.parse(t);
+    if (j.reply) return String(j.reply).trim();
+    if (j.message) return String(j.message).trim();
+    if (j.text) return String(j.text).trim();
+    return t;
+  } catch {
+    // JSON cassé, on essaie d'extraire "reply": "..."
+    const m = t.match(/"reply"\s*:\s*"([\s\S]*?)"\s*[,}]/);
+    if (m) return m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"');
+    return t;
+  }
+}
+
 async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
   const prevHistory = histories.get(jid) || [];
-  // Pas de message de bienvenue pour un vocal / image / document / vidéo
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
   const recent = [...prevHistory, { role: "user", content: text }].slice(-10);
   const controller = new AbortController();
@@ -478,8 +494,12 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null) {
     const response = await fetch(AITHER_URL, { method: "POST", headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET }, body: JSON.stringify(body), signal: controller.signal });
     if (!response.ok) throw new Error("AITHER " + response.status);
     const data = await response.json();
-    const reply = data?.reply?.trim();
+    // FIX : Vercel peut renvoyer reply qui est lui-même du JSON
+    let reply = data?.reply?.trim();
     if (!reply) throw new Error("Réponse vide");
+    reply = cleanAitherReply(reply);
+    // Log du provider image si Vercel le renvoie, pour voir si c'est Pollinations
+    if (data?.provider || data?.imageProvider) console.log("[IMAGE PROVIDER] Vercel a utilisé:", data.provider || data.imageProvider);
     histories.set(jid, [...recent, { role: "assistant", content: reply }]);
     return { reply, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally { clearTimeout(timeout); }
@@ -491,7 +511,7 @@ async function processPending(sock) {
   try {
     trimPending();
     savePending();
-    console.log("🔄 Retour de panne :", PENDING.length, "messages en attente (1 seul à la fois, 30 s entre chaque)");
+    console.log("🔄 Retour de panne :", PENDING.length, "messages en attente (1 seul à la fois, 8 s entre chaque)");
     let first = true;
     while (PENDING.length > 0) {
       const sentRecent = pendingSentLastHour();
@@ -504,7 +524,7 @@ async function processPending(sock) {
       if (!first) await sleep(PENDING_DELAY_MS);
       first = false;
       const item = PENDING[0];
-      PENDING = PENDING.slice(1); // retiré avant l'envoi : jamais d'envoi en double
+      PENDING = PENDING.slice(1);
       savePending();
       try {
         const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
@@ -528,7 +548,6 @@ async function processPending(sock) {
   }
 }
 
-// ===== ANNONCE UNIQUE : PROBLÈME WHATSAPP RÉSOLU =====
 const OUTAGE_ANNOUNCEMENT = "Bonjour 👋 Nous avons rencontré un problème avec WhatsApp ces derniers temps. L'équipe AITHER Intelligence l'a corrigé : tout fonctionne de nouveau normalement. Merci de votre patience !";
 let IS_ANNOUNCING = false;
 async function announceOutageFixed(sock) {
@@ -602,12 +621,11 @@ async function start() {
         if (msgs.length === 0) return;
         const lastMsg = msgs[msgs.length - 1];
         await processSingleMessage(sock, lastMsg);
-      }, 2500));
+      }, 1200));
     }
   });
 }
 
-// ===== FIX VOIX : déballage + détection vocaux =====
 function unwrapMessage(msg) {
   let m = msg?.message;
   if (!m) return null;
@@ -635,7 +653,6 @@ async function processSingleMessage(sock, msg) {
     const prevHistory = histories.get(jid) || [];
     const isFirstMessage = prevHistory.length === 0;
 
-    // ===== FIX VOIX =====
     if (m.audioMessage) {
       const audioMsg = m.audioMessage;
       console.log("🎤 Vocal détecté, ptt:", audioMsg.ptt, "mimetype:", audioMsg.mimetype, "seconds:", audioMsg.seconds);
@@ -717,8 +734,6 @@ async function processSingleMessage(sock, msg) {
 
     if (!text) return;
 
-    // Bienvenue seulement pour un 1er message texte (jamais vocal/image/document/vidéo/sticker),
-    // et fusionnée avec la réponse IA dans UN SEUL message (voir plus bas)
     const welcomeMsg = (isFirstMessage && !mediaType) ? getWelcomeMessage(text) : null;
 
     const MAX_WA_TEXT = 4000;
@@ -766,4 +781,4 @@ async function processSingleMessage(sock, msg) {
   } catch (e) { console.error("Erreur processSingleMessage :", e.message, e.stack); }
 }
 
-start(); 
+start();
