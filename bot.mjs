@@ -11,7 +11,7 @@ import fs from "fs";
 import path from "path";
 import sharp from "sharp";
 
-// ===== MODE ANTI-BAN - CORRIGÉ : RAPIDE MAIS SÛR =====
+// ===== MODE ANTI-BAN =====
 const ANTI_BAN_MODE = process.env.ANTI_BAN_MODE !== "false";
 const SEND_DELAY_MIN_MS = 1200;
 const SEND_DELAY_MAX_MS = 2200;
@@ -42,25 +42,39 @@ function sendMessageSafe(sock, jid, content) {
   return p;
 }
 
-// ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) =====
-// Sa a se pou itilizatè a wè "ap ekri..." pandan AI a ap reflechi
+// ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) - V2 KORRIGE =====
 const typingIntervals = new Map();
-function startTyping(sock, jid) {
-  if (!sock || !jid) return () => {};
-  // Si deja ap ekri pou moun sa a, pa fè 2 fwa
-  if (typingIntervals.has(jid)) return typingIntervals.get(jid).stop;
+function startTyping(sock, jid, replyJid) {
+  const targetJid = jid;
+  if (!sock || !targetJid) return async () => {};
+  if (typingIntervals.has(targetJid)) return typingIntervals.get(targetJid).stop;
   const sendComposing = async () => {
-    try { await sock.sendPresenceUpdate('composing', jid); } catch {}
+    try {
+      await sock.presenceSubscribe(targetJid);
+      await sock.sendPresenceUpdate('composing', targetJid);
+      if (replyJid && replyJid !== targetJid) {
+        try { await sock.sendPresenceUpdate('composing', replyJid); } catch {}
+      }
+      await sock.sendPresenceUpdate('available');
+    } catch (e) {
+      console.log("[TYPING] fail:", e.message);
+    }
   };
+  console.log("[TYPING] Start ... pou", targetJid);
   sendComposing();
-  // WhatsApp efase ... yo apre ~4s, se pou sa nou voye l chak 2.5s pou l rete
-  const interval = setInterval(sendComposing, 2500);
+  const interval = setInterval(sendComposing, 2000);
   const stop = async () => {
     clearInterval(interval);
-    typingIntervals.delete(jid);
-    try { await sock.sendPresenceUpdate('paused', jid); } catch {}
+    typingIntervals.delete(targetJid);
+    try {
+      await sock.sendPresenceUpdate('paused', targetJid);
+      if (replyJid && replyJid !== targetJid) {
+        try { await sock.sendPresenceUpdate('paused', replyJid); } catch {}
+      }
+    } catch {}
+    console.log("[TYPING] Stop ... pou", targetJid);
   };
-  typingIntervals.set(jid, { interval, stop });
+  typingIntervals.set(targetJid, { interval, stop });
   return stop;
 }
 
@@ -539,7 +553,7 @@ async function processPending(sock) {
       PENDING = PENDING.slice(1);
       savePending();
       try {
-        const stopTypingPending = startTyping(sock, item.jid);
+        const stopTypingPending = startTyping(sock, item.jid, item.jid);
         const returnPrompt = `[CONTEXTE SYSTÈME - NE PAS RÉCITER] Tu as été indisponible pendant une petite panne au niveau de nos serveurs. L'utilisateur t'avait envoyé ce message pendant la panne et tu n'as pas pu lui répondre : "${item.text}". Maintenant tu es de retour et tout est fixé. Commence par t'excuser brièvement avec TES PROPRES MOTS, dans LA LANGUE DE SON MESSAGE, en expliquant qu'il y a eu une petite panne au niveau de nos serveurs et que tout est fixé maintenant. Puis réponds normalement à son message, comme si tu n'avais pas été en panne. Ne dis pas que c'est un message automatique.`;
         const result = await askAither(item.jid, returnPrompt, null, null);
         await stopTypingPending();
@@ -627,6 +641,10 @@ async function start() {
       if (msg.key.fromMe) continue;
       const jid = msg.key.remoteJid;
       if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
+      // ===== 3 TI PWEN YO KOMANSE LA, DEPI MESAJ LA RIVE =====
+      const altJidUpsert = msg.key.remoteJidAlt || msg.key.participantAlt;
+      const replyJidUpsert = jid.endsWith("@lid") && altJidUpsert && altJidUpsert.endsWith("@s.whatsapp.net") ? altJidUpsert : jid;
+      startTyping(sock, jid, replyJidUpsert);
       if (!userBuffers.has(jid)) userBuffers.set(jid, []);
       userBuffers.get(jid).push(msg);
       if (userTimeouts.has(jid)) clearTimeout(userTimeouts.get(jid));
@@ -661,15 +679,15 @@ async function processSingleMessage(sock, msg) {
     const phone = jid.split('@')[0];
     trackUser('whatsapp', phone);
     const m = unwrapMessage(msg);
-    if (!m) return;
+    if (!m) { await stopTyping(); return; }
     let text = m.conversation || m.extendedTextMessage?.text || "";
     let mediaBuffer = null;
     let mediaType = null;
     const prevHistory = histories.get(jid) || [];
     const isFirstMessage = prevHistory.length === 0;
 
-    // ===== 3 TI PWEN YO - LI KOMANSE EKRI DEPI LA =====
-    stopTyping = startTyping(sock, replyJid);
+    // Re-itilize typing ki te komanse nan upsert la, pa kreye yon 2èm
+    stopTyping = startTyping(sock, jid, replyJid);
 
     if (m.audioMessage) {
       const audioMsg = m.audioMessage;
@@ -783,14 +801,13 @@ async function processSingleMessage(sock, msg) {
     addStat('whatsapp', finalSuspect, text.trim(), mod);
     try {
       const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
-      // On arrête les ... juste avant d'envoyer, comme un vrai humain qui finit d'écrire
       await stopTyping();
       const sent = await sendMessageSafe(sock, replyJid, { text: finalText });
       console.log("[WA] sendMessage OK vers", replyJid, "id:", sent?.key?.id, "status:", sent?.status);
     } catch (e) { console.error("[WA] sendMessage ÉCHEC:", e.message); throw e; }
     if (imageUrl) {
       console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100), "| caption:", imageCaption);
-      const stopTypingImg = startTyping(sock, replyJid);
+      const stopTypingImg = startTyping(sock, jid, replyJid);
       await new Promise(r => setTimeout(r, 1000));
       try {
         if (imageUrl.startsWith("http")) { await stopTypingImg(); await sendMessageSafe(sock, replyJid, { image: { url: imageUrl }, caption: imageCaption }); console.log("✅ Image envoyée"); }
