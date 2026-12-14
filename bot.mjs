@@ -140,7 +140,29 @@ const histories = new Map();
 const userTimeouts = new Map();
 const userBuffers = new Map();
 
-// ===== MEMWA PÈMANAN - BOT LA SONJE NON + FOTO + TOUT BAGAY - TÈKS + VOCAL + FOTO =====
+// ===== DETEKSYON LANG - FIKSE SOU PREMYE MESAJ LA =====
+function detectLangFromText(text) {
+  if (!text) return null;
+  const t = String(text).toLowerCase();
+  // Chanjman lang eksplisit - sa a gen priyorite
+  if (t.includes("parle en français") || t.includes("parle francais") || t.includes("en français") || t.includes("speak french")) return "fr";
+  if (t.includes("speak english") || t.includes("in english") || t.includes("parle en anglais")) return "en";
+  if (t.includes("habla español") || t.includes("en español") || t.includes("parle en espagnol")) return "es";
+  if (t.includes("pale kreyol") || t.includes("pale kreyòl") || t.includes("en créole") || t.includes("en creole")) return "ht";
+  // Deteksyon otomatik - sèlman sou tèks pwòp itilizatè a, PA sou memwa
+  const creoleStrong = ["mwen", "sak pase", "kijan ou ye", "mesi anpil", "poukisa", "kijan", "m ap", "mwen vle", "ban mwen"];
+  if (creoleStrong.some(w => t.includes(w))) return "ht";
+  const french = ["bonjour", "salut", "je veux", "je voudrais", "fais moi", "fais-moi", "peux-tu", "tu peux", "merci", "génère", "crée", "comment", "pourquoi", "c'est quoi", "fais-moi un", "un logo", "une photo"];
+  if (french.some(w => t.includes(w))) return "fr";
+  const english = ["hello", "hi there", "please", "can you", "could you", "generate", "make me", "create", "i want", "i need", "how to", "what is", "tell me", "give me", "show me"];
+  if (english.some(w => t.includes(w))) return "en";
+  const spanish = ["hola", "quiero", "gracias", "por favor", "como estas", "cómo", "hazme", "ayuda", "puedes", "necesito", "dime"];
+  if (spanish.some(w => t.includes(w))) return "es";
+  return null;
+}
+const LANG_NAMES = { fr: "French", en: "English", ht: "Haitian Creole", es: "Spanish" };
+
+// ===== MEMWA PÈMANAN - BOT LA SONJE NON + FOTO + LANG + TOUT BAGAY =====
 const MEMORY_FILE = USE_DATA_DIR === "." ? "memory.json" : path.join(DATA_DIR, "memory.json");
 let USER_MEMORY = {};
 try {
@@ -158,8 +180,9 @@ function saveMemory() {
 }
 
 function getUserMemory(jid) {
-  if (!USER_MEMORY[jid]) USER_MEMORY[jid] = { name: null, facts: [], photoHistory: [], firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), msgCount: 0 };
+  if (!USER_MEMORY[jid]) USER_MEMORY[jid] = { name: null, facts: [], photoHistory: [], lang: null, firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), msgCount: 0 };
   if (!USER_MEMORY[jid].photoHistory) USER_MEMORY[jid].photoHistory = [];
+  if (!USER_MEMORY[jid].facts) USER_MEMORY[jid].facts = [];
   return USER_MEMORY[jid];
 }
 
@@ -206,6 +229,18 @@ function updateUserMemory(jid, text) {
   const mem = getUserMemory(jid);
   mem.lastSeen = new Date().toISOString();
   mem.msgCount = (mem.msgCount || 0) + 1;
+  // ===== LANG LOCK : Fikse lang lan sou premye mesaj la, chanje sèlman si itilizatè a mande l =====
+  const detected = detectLangFromText(text);
+  const isExplicitChange = text && /parle en français|parle francais|speak english|speak french|habla español|pale kreyol|pale kreyòl/i.test(text);
+  if (detected) {
+    if (!mem.lang) {
+      mem.lang = detected;
+      console.log(`🌍 Lang fikse pou ${jid}: ${detected}`);
+    } else if (isExplicitChange && mem.lang !== detected) {
+      mem.lang = detected;
+      console.log(`🌍 Lang chanje pou ${jid}: ${detected} (itilizatè a te mande l)`);
+    }
+  }
   const name = extractName(text);
   if (name && mem.name !== name) {
     mem.name = name;
@@ -240,21 +275,24 @@ function savePhotoMemory(jid, photoMemory, caption) {
 function getPhotoMemoryContext(jid) {
   const mem = USER_MEMORY[jid];
   if (!mem || !mem.photoHistory || mem.photoHistory.length === 0) return "";
-  let ctx = `\n[MEMWA FOTO - ITILIZATÈ A TE VOYE FOTO SA YO AVAN, OU DWE SONJE YO :]`;
+  let ctx = `\n[PHOTO MEMORY - USER SENT THESE PHOTOS BEFORE, YOU MUST REMEMBER THEM :]`;
   mem.photoHistory.forEach((p, i) => {
-    ctx += `\nFoto ${i+1} (${p.at}) - Caption itilizatè a te ekri: "${p.caption}" - Sa ou te wè sou li + tèks ki te ekri sou li: ${p.description}`;
+    ctx += `\nPhoto ${i+1} (${p.at}) - User caption: "${p.caption}" - What you saw + text written on it: ${p.description}`;
   });
-  ctx += `\n[SI ITILIZATÈ A MANDE "sa ki te sou foto a" / "kisa foto a te di" / "sa ki te ekri sou foto a" / "konbyen ... te koute sou foto a" / "ou sonje foto m te voye a", REPONN AK ENFÒMASYON SA YO, PA DI OU PA SONJE. Pa di "voye l ankò" sof si li mande yon NOUVO foto. Si li mande yon detay ki nan foto a, chèche l nan deskripsyon an.]`;
+  ctx += `\n[IF USER ASKS "what was on the photo" / "what did the photo say", ANSWER WITH THIS INFO, DO NOT SAY YOU DON'T REMEMBER. Do not say "send it again" unless he asks for a NEW photo.]`;
   return ctx;
 }
 
+// ===== MEMWA AN ANGLE - POU LI PA TWONPE DETEKSYON LANG LAN =====
 function getMemoryContext(jid) {
   const mem = USER_MEMORY[jid];
   if (!mem) return "";
   let ctx = "";
-  if (mem.name) ctx += `\n[MEMWA - ITILIZATÈ SA A RELE ${mem.name}. Rele l pa non l pafwa, pa nan chak fraz. Pa janm bliye non l. Si l mande "c'est quoi mon nom / kiyès mwen ye", reponn ${mem.name}.]`;
-  if (mem.facts && mem.facts.length > 0) ctx += `\n[MEMWA - Ou konnen sou li : ${mem.facts.join(", ")}.]`;
-  if (mem.msgCount > 1) ctx += `\n[MEMWA - Se pa premye fwa l pale avè w, li te deja pale ${mem.msgCount} fwa.]`;
+  // LANG LOCK an Angle, li di Vercel ki lang pou l reponn
+  if (mem.lang) ctx += `\n[LANGUAGE LOCK - USER LANGUAGE IS ${LANG_NAMES[mem.lang] || mem.lang} (${mem.lang}). Reply ONLY in ${LANG_NAMES[mem.lang] || mem.lang}. Do NOT switch language unless user explicitly asks "parle en français" / "speak english" / "pale kreyol" / "habla español". The FIRST message language is the locked language.]`;
+  if (mem.name) ctx += `\n[MEMORY - USER NAME IS ${mem.name}. Call him by his name sometimes, not in every sentence. Never forget his name. If he asks "what is my name", answer ${mem.name}.]`;
+  if (mem.facts && mem.facts.length > 0) ctx += `\n[MEMORY - You know about him: ${mem.facts.join(", ")}.]`;
+  if (mem.msgCount > 1) ctx += `\n[MEMORY - This is not his first time talking to you, he already talked ${mem.msgCount} times.]`;
   ctx += getPhotoMemoryContext(jid);
   return ctx;
 }
@@ -269,15 +307,15 @@ const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUSPECT_LOG = 100;
 
-function getWelcomeMessage(text) {
-  const t = (text || "").toLowerCase();
-  if (t.includes("hello") || t.includes("hi") || t.includes("hey")) {
+function getWelcomeMessage(text, lang) {
+  const code = lang || detectLangFromText(text) || "fr";
+  if (code === "en") {
     return `👋 *Welcome to AITHER!*\n\nI am *NEXORA OMNI V1*, your AI assistant. I can generate images, edit your photos, analyze documents, or answer any of your questions. 🚀\n\n📢 *To stay updated on my latest features* (like the upcoming OMNI V1.lite and NEXORA ONE+), join the official *AITHER GROUP* channel:\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
   }
-  if (t.includes("hola") || t.includes("buenos")) {
+  if (code === "es") {
     return `👋 *¡Bienvenido a AITHER!*\n\nSoy *NEXORA OMNI V1*, tu asistente de IA. Puedo generar imágenes, editar tus fotos, analizar documentos o responder a todas tus preguntas. 🚀\n\n📢 *Para no perderte ninguna actualización* (como la llegada de OMNI V1.lite y NEXORA ONE+), únete al canal oficial de *AITHER GROUP*:\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
   }
-  if (t.includes("bonjou") || t.includes("sak pase") || t.includes("kijan")) {
+  if (code === "ht") {
     return `👋 *Byenveni sou AITHER !*\n\nMwen se *NEXORA OMNI V1*, asistan IA w. Mwen ka jenere imaj, modifye foto w, analize dokiman w, oswa reponn tout kesyon w yo. 🚀\n\n📢 *Pou w pa rate okenn mizajou* (tankou OMNI V1.lite ak NEXORA ONE+ k ap vini yo), antre nan chanèl ofisyèl *AITHER GROUP* la :\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
   }
   return `👋 *Bienvenue sur AITHER !*\n\nJe suis *NEXORA OMNI V1*, ton assistant IA. Je peux générer des images, retoucher tes photos, analyser tes documents ou répondre à toutes tes questions. 🚀\n\n📢 *Pour ne rien rater de mes mises à jour* (comme l'arrivée de OMNI V1.lite ou NEXORA ONE+), rejoins la chaîne officielle *AITHER GROUP* :\n👉 https://whatsapp.com/channel/0029VbEfG2G72WTx1R4IDw3s`;
@@ -632,8 +670,13 @@ function cleanAitherReply(raw) {
 async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
-  const userTextWithMemory = memoryContext ? text + memoryContext : text;
-  const recent = [...prevHistory, { role: "user", content: userTextWithMemory }].slice(-10);
+  // ISTWA PWÒP : istwa a kenbe sèlman tèks pwòp itilizatè a, PA memwa a, pou deteksyon lang pa twonpe
+  const pureRecent = [...prevHistory, { role: "user", content: text }].slice(-10);
+  // VOYE BAY VERCEL : sèlman dènye mesaj la gen memwa a, premye mesaj yo rete pwòp
+  const recent = pureRecent.map((m, idx) => {
+    if (idx === pureRecent.length - 1 && memoryContext) return { role: m.role, content: m.content + memoryContext };
+    return m;
+  });
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
   try {
@@ -653,7 +696,7 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
     if (!reply) throw new Error("Réponse vide");
     reply = cleanAitherReply(reply);
     if (data?.provider || data?.imageProvider) console.log("[IMAGE PROVIDER] Vercel a utilisé:", data.provider || data.imageProvider);
-    histories.set(jid, [...recent, { role: "assistant", content: reply }]);
+    histories.set(jid, [...pureRecent, { role: "assistant", content: reply }]);
     return { reply, transcription: data?.transcription || null, photoMemory: data?.photoMemory || null, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally { clearTimeout(timeout); }
 }
@@ -914,15 +957,16 @@ async function processSingleMessage(sock, msg) {
     const isAudioPlaceholder = mediaType === "audio";
     const mem = isAudioPlaceholder ? getUserMemory(jid) : updateUserMemory(jid, text);
     const memoryContext = getMemoryContext(jid);
+    const userLang = mem.lang || detectLangFromText(text) || "fr";
 
-    const welcomeMsg = (isFirstMessage && !mediaType && !mem.name) ? getWelcomeMessage(text) : null;
+    const welcomeMsg = (isFirstMessage && !mediaType && !mem.name) ? getWelcomeMessage(text, userLang) : null;
 
     const MAX_WA_TEXT = 4000;
     if (text.length > MAX_WA_TEXT) {
       console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
       text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus. Réponds à ce début et préviens brièvement l'utilisateur que la fin de son message n'a pas pu être lue.]";
     }
-    console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non");
+    console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non", "| lang:", userLang);
     const [modResult, chatResult] = await Promise.allSettled([
       detectSuspectAI(isAudioPlaceholder ? "vocal" : text.trim()),
       askAither(jid, text.trim(), mediaBuffer, mediaType, memoryContext)
@@ -932,7 +976,8 @@ async function processSingleMessage(sock, msg) {
       console.log("⚠️ askAither échoué:", chatResult.reason?.message);
       await stopTyping();
       addPending(jid, text.trim(), mediaType);
-      await sendMessageSafe(sock, replyJid, { text: "Mwen te gen yon ti pwoblèm ak sèvè a 😔\n\nVoye mesaj ou a ankò, m ap reponn ou touswit." });
+      const failMsg = userLang === "ht" ? "Mwen te gen yon ti pwoblèm ak sèvè a 😔\n\nVoye mesaj ou a ankò, m ap reponn ou touswit." : userLang === "en" ? "I had a small server issue 😔\n\nSend your message again, I'll answer right away." : userLang === "es" ? "Tuve un pequeño problema con el servidor 😔\n\nEnvía tu mensaje de nuevo, te respondo enseguida." : "J'ai eu un petit problème avec le serveur 😔\n\nRenvoie ton message, je te réponds tout de suite.";
+      await sendMessageSafe(sock, replyJid, { text: failMsg });
       addStat('whatsapp', mod.suspect || false, text.trim(), mod);
       return;
     }
@@ -968,7 +1013,7 @@ async function processSingleMessage(sock, msg) {
     // ===== ANTI-FOTO-FANTOM : Pa di "voilà foto" si pa gen foto =====
     if ((!imageUrl) && /voilà.*(photo|image|logo|poster|affiche)|voici.*(photo|image|logo|poster)|men.*(foto|imaj|logo)|here.*(photo|image|logo)/i.test(reply)) {
       console.log("[ANTI-FANTOM] Repons di 'voilà foto' men pa gen foto, nou korije l");
-      reply = `Mwen te eseye fè foto a, men li pa t pase 😔\n\nVoye demann ou an ankò, m ap eseye ankò pou ou.`;
+      reply = userLang === "ht" ? `Mwen te eseye fè foto a, men li pa t pase 😔\n\nVoye demann ou an ankò, m ap eseye ankò pou ou.` : userLang === "en" ? `I tried to make the photo, but it didn't go through 😔\n\nSend your request again, I'll try again.` : `J'ai essayé de faire la photo, mais ça n'a pas marché 😔\n\nRenvoie ta demande, je réessaie.`;
     }
     try {
       const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
