@@ -128,6 +128,8 @@ console.log("AUTH_DIR:", FINAL_AUTH_DIR);
 console.log("STATS_FILE:", FINAL_STATS_FILE);
 console.log("PENDING_FILE:", FINAL_PENDING_FILE);
 console.log("MODERATION_MODELS:", MODERATION_MODELS.join(" -> "));
+console.log("BOT_SECRET len:", BOT_SECRET.length, "| tail:", JSON.stringify(BOT_SECRET.slice(-3)));
+console.log("AITHER_URL:", AITHER_URL);
 
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
@@ -548,9 +550,7 @@ function cleanAitherReply(raw) {
   }
 }
 
-// ===== FIX PRINCIPAL : askAither séparé =====
-// AVANT : on collait history + memoryContext dans le dernier message -> 3042 chars -> Vercel croyait que "salut" était trop long
-// APRES : userMessage = SEULEMENT le message actuel, history et memory à part
+// ===== FIX AUTH : lecture du body 401 + distinction erreur config vs panne =====
 async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
@@ -572,8 +572,18 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
     } else if (mediaType) {
       console.log("[RAILWAY] ⚠️ mediaBuffer NULL pour", mediaType, "- téléchargement Baileys échoué, on envoie sans média");
     }
-    const response = await fetch(AITHER_URL, { method: "POST", headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET }, body: JSON.stringify(body), signal: controller.signal });
-    if (!response.ok) throw new Error("AITHER " + response.status);
+    const response = await fetch(AITHER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      console.error("[RAILWAY] Vercel NON-OK", response.status, "| body:", errText.slice(0, 250));
+      // Encodage du détail dans le message d'erreur pour que processSingleMessage puisse distinguer 401
+      throw new Error(`AITHER_${response.status}__${errText.slice(0, 200)}`);
+    }
     const data = await response.json();
     let reply = data?.reply?.trim();
     if (!reply) throw new Error("Réponse vide");
@@ -669,218 +679,4 @@ async function start() {
       STATS.whatsappStatus = "offline"; saveStats();
       const status = lastDisconnect?.error?.output?.statusCode; console.log("Connexion fermée, code:", status);
       if (status === DisconnectReason.loggedOut) { console.log("Déconnecté, j'efface auth..."); try { fs.rmSync(FINAL_AUTH_DIR, { recursive: true, force: true }); } catch {} CODE_DEJA_DEMANDE = false; CODE_ACTUEL = null; setTimeout(start, 5000); return; }
-      if (!sock.authState.creds.registered) { RETRY_COUNT++; const delayMin = Math.min(10 * RETRY_COUNT, 60); console.log("Pas encore lié. Nouvelle tentative dans " + delayMin + " min."); CODE_DEJA_DEMANDE = false; setTimeout(start, delayMin * 60 * 1000); return; }
-      RETRY_COUNT = 0; console.log("Reconnexion dans 5s..."); setTimeout(start, 5000);
-    }
-  });
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const msg of messages) {
-      if (msg.key.fromMe) continue;
-      const jid = msg.key.remoteJid;
-      if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
-      const altJidUpsert = msg.key.remoteJidAlt || msg.key.participantAlt;
-      const replyJidUpsert = jid.endsWith("@lid") && altJidUpsert && altJidUpsert.endsWith("@s.whatsapp.net") ? altJidUpsert : jid;
-      startTyping(sock, jid, replyJidUpsert);
-      if (!userBuffers.has(jid)) userBuffers.set(jid, []);
-      userBuffers.get(jid).push(msg);
-      if (userTimeouts.has(jid)) clearTimeout(userTimeouts.get(jid));
-      userTimeouts.set(jid, setTimeout(async () => {
-        const msgs = userBuffers.get(jid) || []; userBuffers.set(jid, []); userTimeouts.delete(jid);
-        if (msgs.length === 0) return;
-        const lastMsg = msgs[msgs.length - 1];
-        await processSingleMessage(sock, lastMsg);
-      }, 1200));
-    }
-  });
-}
-function unwrapMessage(msg) {
-  let m = msg?.message;
-  if (!m) return null;
-  if (m.ephemeralMessage) m = m.ephemeralMessage.message;
-  if (m.viewOnceMessage) m = m.viewOnceMessage.message;
-  if (m.viewOnceMessageV2) m = m.viewOnceMessageV2.message;
-  if (m.viewOnceMessageV2Extension) m = m.viewOnceMessageV2Extension.message;
-  if (m.documentWithCaptionMessage) m = m.documentWithCaptionMessage.message;
-  if (m.ephemeralMessage) m = m.ephemeralMessage.message;
-  return m;
-}
-async function processSingleMessage(sock, msg) {
-  let stopTyping = () => {};
-  try {
-    const jid = msg.key.remoteJid;
-    const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
-    const replyJid = jid.endsWith("@lid") && altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
-    const phone = jid.split('@')[0];
-    trackUser('whatsapp', phone);
-    const m = unwrapMessage(msg);
-    if (!m) { await stopTyping(); return; }
-    let text = m.conversation || m.extendedTextMessage?.text || "";
-    let mediaBuffer = null;
-    let mediaType = null;
-    let originalCaption = "";
-    const prevHistory = histories.get(jid) || [];
-    const isFirstMessage = prevHistory.length === 0;
-    stopTyping = startTyping(sock, jid, replyJid);
-    if (m.audioMessage) {
-      const audioMsg = m.audioMessage;
-      console.log("🎤 Vocal détecté, ptt:", audioMsg.ptt, "mimetype:", audioMsg.mimetype, "seconds:", audioMsg.seconds);
-      mediaBuffer = await downloadMedia(audioMsg, "audio");
-      mediaType = "audio";
-      text = "Transcris ce vocal et réponds à ce que la personne dit";
-      console.log("🎤 Vocal téléchargé, taille:", mediaBuffer?.length);
-      if (!mediaBuffer) { await stopTyping(); await sendMessageSafe(sock, replyJid, { text: "❌ Je n'ai pas pu télécharger ton vocal. Renvoie-le stp." }); return; }
-    }
-    else if (m.imageMessage) {
-      mediaBuffer = await downloadMedia(m.imageMessage, "image");
-      mediaType = "image";
-      const caption = m.imageMessage.caption || "";
-      originalCaption = caption;
-      let editCmd = detectImageCommand(caption);
-      if (!editCmd && caption) editCmd = await detectImageIntentAI(caption);
-      if (!editCmd && caption && detectEditIntent(caption)) console.log("[EDIT INTENT] Demande d'édition détectée:", caption.slice(0, 80));
-      if (editCmd && mediaBuffer) {
-        try {
-          await sendMessageSafe(sock, replyJid, { text: `🎨 Retouche *${editCmd}* en cours…` });
-          const edited = await processImage(mediaBuffer, editCmd);
-          await stopTyping();
-          await sendMessageSafe(sock, replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence\n💡 Pour une qualité max, envoie ta photo en *Document* (📎).` });
-          addStat('whatsapp', false, `[IMAGE EDIT: ${editCmd}]`, null); return;
-        } catch (e) { console.error("❌ Retouche erreur:", e.message); await stopTyping(); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie avec une autre photo." }); return; }
-      }
-      text = caption || "Décris en détail ce que tu vois sur ce fichier et réponds en court";
-      console.log("🖼️ Image reçue (analyse IA), taille:", mediaBuffer?.length);
-    }
-    else if (m.documentMessage) {
-      const mimetype = m.documentMessage.mimetype || "";
-      const fileName = m.documentMessage.fileName || "";
-      const isImage = mimetype.startsWith("image/") || /\.(jpg|jpeg|png|webp)$/i.test(fileName);
-      if (isImage) {
-        mediaBuffer = await downloadMedia(m.documentMessage, "document");
-        mediaType = "image";
-        const caption = m.documentMessage.caption || "";
-        originalCaption = caption;
-        let editCmd = detectImageCommand(caption);
-        if (!editCmd && caption) editCmd = await detectImageIntentAI(caption);
-        if (editCmd && mediaBuffer) {
-          try {
-            await sendMessageSafe(sock, replyJid, { text: `🎨 Retouche *${editCmd}* en cours (qualité originale)…` });
-            const edited = await processImage(mediaBuffer, editCmd);
-            await stopTyping();
-            await sendMessageSafe(sock, replyJid, { image: edited, caption: `✨ Retouche *${editCmd}* • AITHER Intelligence` });
-            addStat('whatsapp', false, `[IMAGE EDIT DOC: ${editCmd}]`, null); return;
-          } catch (e) { console.error("❌ Retouche doc erreur:", e.message); await stopTyping(); await sendMessageSafe(sock, replyJid, { text: "❌ Retouche impossible. Réessaie." }); return; }
-        }
-        text = caption || "Décris en détail ce que tu vois sur cette image et réponds en court";
-      } else {
-        mediaBuffer = await downloadMedia(m.documentMessage, "document");
-        mediaType = "document";
-        originalCaption = m.documentMessage.caption || "";
-        text = m.documentMessage.caption || "Lis ce fichier et résume-le en court";
-        console.log("📄 Document reçu");
-      }
-    }
-    else if (m.videoMessage) {
-      mediaBuffer = await downloadMedia(m.videoMessage, "video");
-      mediaType = "video";
-      text = m.videoMessage.caption || "Décris ce que tu vois dans ce fichier";
-      console.log("🎬 Vidéo reçue");
-    }
-    else if (m.stickerMessage) {
-      mediaBuffer = await downloadMedia(m.stickerMessage, "image");
-      mediaType = "image";
-      originalCaption = "";
-      text = "Décris ce sticker en court et réponds de façon amusante";
-      console.log("🏷️ Sticker reçu");
-    }
-    if (!m.imageMessage && !m.documentMessage && !m.videoMessage && !m.audioMessage && text) {
-      const t = text.toLowerCase().trim();
-      if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
-        await stopTyping();
-        await sendMessageSafe(sock, replyJid, { text: `📸 *Retouche Photo AITHER*\n\nEnvoie une photo avec l’une de ces légendes :\n\n• *net* / *hd* — Netteté + contraste\n• *cinema* — Look cinéma (Teal & Orange)\n• *vibrant* — Couleurs vives\n• *bw* — Noir & blanc\n• *portrait* — Optimisé visage\n\n💡 Pour les modifications (ex: "ajoute une voiture"), envoie la photo avec ta demande en légende.\n\n💡 Envoie en *Document* (📎) pour garder la qualité max (WhatsApp compresse les photos).` });
-        return;
-      }
-    }
-    if (!text) { await stopTyping(); return; }
-    if (shouldForget(text) && !mediaType) {
-      delete USER_MEMORY[jid];
-      saveMemory();
-      histories.delete(jid);
-      await stopTyping();
-      await sendMessageSafe(sock, replyJid, { text: "Ok, mwen bliye tout sou ou 😅\n\nMemwa ou efase. Si ou vle, di m ankò ki jan ou rele." });
-      return;
-    }
-    const isAudioPlaceholder = mediaType === "audio";
-    const mem = isAudioPlaceholder ? getUserMemory(jid) : updateUserMemory(jid, text);
-    const memoryContext = getMemoryContext(jid);
-    const userLang = mem.lang || detectLangFromText(text) || "fr";
-    const welcomeMsg = (isFirstMessage && !mediaType && !mem.name) ? getWelcomeMessage(text, userLang) : null;
-
-    const MAX_WA_TEXT = 12000;
-    if (text.length > MAX_WA_TEXT) {
-      console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
-      text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus.]";
-    }
-    console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non", "| lang:", userLang);
-    const [modResult, chatResult] = await Promise.allSettled([
-      detectSuspectAI(isAudioPlaceholder ? "vocal" : text.trim()),
-      askAither(jid, text.trim(), mediaBuffer, mediaType, memoryContext)
-    ]);
-    const mod = modResult.status === "fulfilled" ? modResult.value : { suspect: detectSuspectLocal(text.trim()), category: "fallback", severity: 0, reason: "", confidence: null };
-    if (chatResult.status === "rejected") {
-      console.log("⚠️ askAither échoué:", chatResult.reason?.message);
-      await stopTyping();
-      addPending(jid, text.trim(), mediaType);
-      const failMsg = userLang === "ht" ? "Mwen te gen yon ti pwoblèm ak sèvè a 😔\n\nVoye mesaj ou a ankò, m ap reponn ou touswit." : userLang === "en" ? "I had a small server issue 😔\n\nSend your message again, I'll answer right away." : userLang === "es" ? "Tuve un pequeño problema con el servidor 😔\n\nEnvía tu mensaje de nuevo, te respondo enseguida." : "J'ai eu un petit problème avec le serveur 😔\n\nRenvoie ton message, je te réponds tout de suite.";
-      await sendMessageSafe(sock, replyJid, { text: failMsg });
-      addStat('whatsapp', mod.suspect || false, text.trim(), mod);
-      return;
-    }
-    const vocalTranscription = chatResult.value.transcription || null;
-    if (mediaType === "audio" && vocalTranscription) {
-      console.log("[MEMWA VOCAL] Transkripsyon:", vocalTranscription.slice(0, 120));
-      if (shouldForget(vocalTranscription)) {
-        delete USER_MEMORY[jid]; saveMemory(); histories.delete(jid);
-        await stopTyping();
-        await sendMessageSafe(sock, replyJid, { text: "Ok, mwen bliye tout sou ou 😅\n\nMemwa ou efase." });
-        return;
-      }
-      const memVocal = updateUserMemory(jid, vocalTranscription);
-      if (memVocal.name) console.log(`🧠 Non kenbe nan vocal: ${memVocal.name}`);
-    }
-    const photoMemory = chatResult.value.photoMemory || null;
-    if ((mediaType === "image" || mediaType === "document") && (photoMemory || chatResult.value.reply)) {
-      const realCaption = originalCaption && !originalCaption.includes("Décris en détail") ? originalCaption : "";
-      const toSave = photoMemory || chatResult.value.reply;
-      savePhotoMemory(jid, toSave, realCaption);
-    }
-    console.log("[WA] Réponse Vercel OK, len:", chatResult.value.reply?.length);
-    let reply = chatResult.value.reply;
-    const imageUrl = chatResult.value.imageUrl;
-    const imageCaption = chatResult.value.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence";
-    const aitherSuspect = chatResult.value.suspect;
-    const finalSuspect = mod.suspect || aitherSuspect;
-    addStat('whatsapp', finalSuspect, vocalTranscription || text.trim(), mod);
-    try {
-      const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
-      await stopTyping();
-      const sent = await sendMessageSafe(sock, replyJid, { text: finalText });
-      console.log("[WA] sendMessage OK vers", replyJid, "id:", sent?.key?.id, "status:", sent?.status);
-    } catch (e) { console.error("[WA] sendMessage ÉCHEC:", e.message); throw e; }
-    if (imageUrl) {
-      console.log("🖼️ Envoi image:", String(imageUrl).slice(0, 100), "| caption:", imageCaption);
-      const stopTypingImg = startTyping(sock, jid, replyJid);
-      await new Promise(r => setTimeout(r, 1000));
-      try {
-        if (imageUrl.startsWith("http")) { await stopTypingImg(); await sendMessageSafe(sock, replyJid, { image: { url: imageUrl }, caption: imageCaption }); console.log("✅ Image envoyée"); }
-        else if (imageUrl.startsWith("data:image")) { const base64 = imageUrl.split(",")[1]; const buf = Buffer.from(base64, "base64"); await stopTypingImg(); await sendMessageSafe(sock, replyJid, { image: buf, caption: imageCaption }); console.log("✅ Image base64 envoyée"); }
-      } catch (e) {
-        await stopTypingImg();
-        console.error("❌ Erreur envoi image:", e.message);
-        if (imageUrl.startsWith("http")) await sendMessageSafe(sock, replyJid, { text: `🖼️ Voici ton image, clique dessus :\n${imageUrl}` });
-        else await sendMessageSafe(sock, replyJid, { text: `Désolé, l'image n'a pas pu s'envoyer. Réessaie.` });
-      }
-    }
-  } catch (e) { console.error("Erreur processSingleMessage :", e.message, e.stack); await stopTyping(); }
-}
-start();
+      if (!sock.authState.creds.registered) { RETRY_COUNT++; const delayMin = Math.min(10 * RETRY_COUNT, 60); console.log("Pas encore lié. Nouvelle tentative dans " + delayMin + " min."); CODE_DEJA_DEMANDE =
