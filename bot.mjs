@@ -104,16 +104,24 @@ if (process.env.RESET_AUTH === "true") {
   } catch {}
 }
 
-const AITHER_URL = process.env.AITHER_URL;
-const BOT_SECRET = process.env.BOT_SECRET;
+// ===== FIX : .trim() pour enlever espaces / \n invisibles =====
+const AITHER_URL = (process.env.AITHER_URL || "").trim();
+const BOT_SECRET = (process.env.BOT_SECRET || "").trim();
+const VERCEL_BYPASS_SECRET = (process.env.VERCEL_BYPASS_SECRET || "").trim();
 const PHONE = (process.env.PHONE || "").replace(/\D/g, "");
 const PORT = process.env.PORT || 3000;
 
-const MODERATION_API_URL = process.env.MODERATION_API_URL ||
-  "https://api.groq.com/openai/v1/chat/completions";
-const MODERATION_API_KEY = process.env.MODERATION_API_KEY ||
-  process.env.GROQ_API_KEY;
-const MODERATION_MODELS = ["llama-3.1-8b-instant"];
+const MODERATION_API_URL = (process.env.MODERATION_API_URL ||
+  "https://api.groq.com/openai/v1/chat/completions").trim();
+const MODERATION_API_KEY = (process.env.MODERATION_API_KEY ||
+  process.env.GROQ_API_KEY || "").trim();
+
+// ===== FIX GROQ 404 : modèles actifs =====
+const MODERATION_MODELS = [
+  "openai/gpt-oss-20b",
+  "llama-3.3-70b-versatile",
+  "llama-3.1-8b-instant"
+];
 const MODERATION_TIMEOUT_MS = 6000;
 
 if (!AITHER_URL || !BOT_SECRET || !PHONE) {
@@ -121,13 +129,16 @@ if (!AITHER_URL || !BOT_SECRET || !PHONE) {
   process.exit(1);
 }
 if (!MODERATION_API_KEY) {
-  console.warn("⚠️ MODERATION_API_KEY / GROQ_API_KEY absent — la modération IA ne fonctionnera pas (fallback local uniquement)");
+  console.warn("⚠️ MODERATION_API_KEY / GROQ_API_KEY absent — fallback local uniquement");
 }
 console.log("PHONE utilisé:", PHONE);
 console.log("AUTH_DIR:", FINAL_AUTH_DIR);
 console.log("STATS_FILE:", FINAL_STATS_FILE);
 console.log("PENDING_FILE:", FINAL_PENDING_FILE);
 console.log("MODERATION_MODELS:", MODERATION_MODELS.join(" -> "));
+console.log("AITHER_URL:", AITHER_URL);
+console.log("BOT_SECRET len:", BOT_SECRET.length, "| tail:", JSON.stringify(BOT_SECRET.slice(-3)));
+console.log("VERCEL_BYPASS_SECRET présent:", !!VERCEL_BYPASS_SECRET);
 
 let CODE_DEJA_DEMANDE = false;
 let CODE_ACTUEL = null;
@@ -318,16 +329,29 @@ async function detectImageIntentAI(text) {
   if (!text || !text.trim()) return null;
   if (!MODERATION_API_KEY) return null;
   const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp. L'utilisateur a envoyé une image accompagnée de ce texte : "${text.replace(/"/g, '\\"')}" L'utilisateur demande-t-il de MODIFIER, RETOUCHER ou AMÉLIORER cette image ? Si OUI, choisis le style le plus approprié parmi : "hd", "cinema", "vibrant", "bw", "portrait", "none" (si l'utilisateur demande juste ce qu'il y a sur la photo, ou parle d'autre chose) Réponds UNIQUEMENT en JSON valide, sans markdown : {"isEdit": true|false, "style": "hd|cinema|vibrant|bw|portrait|none"}`;
-  try {
-    const res = await fetch(MODERATION_API_URL, { method: "POST", headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" }, body: JSON.stringify({ model: "llama-3.1-8b-instant", messages: [{ role: "user", content: systemPrompt }], temperature: 0, max_tokens: 50 }) });
-    if (!res.ok) return null;
-    const data = await res.json();
-    const content = data?.choices?.[0]?.message?.content;
-    if (!content) return null;
-    const parsed = JSON.parse(content);
-    if (parsed.isEdit && parsed.style !== "none") { console.log("[IMAGE INTENT] Détecté par IA:", parsed.style); return parsed.style; }
-    return null;
-  } catch (e) { console.error("[IMAGE INTENT] Erreur:", e.message); return null; }
+  for (const model of MODERATION_MODELS) {
+    try {
+      const res = await fetch(MODERATION_API_URL, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: systemPrompt }], temperature: 0, max_tokens: 50 })
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const content = data?.choices?.[0]?.message?.content;
+      if (!content) continue;
+      const parsed = JSON.parse(content);
+      if (parsed.isEdit && parsed.style !== "none") {
+        console.log("[IMAGE INTENT] Détecté par IA:", parsed.style);
+        return parsed.style;
+      }
+      return null;
+    } catch (e) {
+      console.error("[IMAGE INTENT] Erreur model", model, ":", e.message);
+      continue;
+    }
+  }
+  return null;
 }
 async function processImage(buffer, command) {
   let pipeline = sharp(buffer, { failOn: "none" }).rotate();
@@ -455,7 +479,12 @@ async function detectSuspectAI(text) {
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), MODERATION_TIMEOUT_MS);
-      const res = await fetch(MODERATION_API_URL, { method: "POST", headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" }, body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: text }], temperature: 0, max_tokens: 200 }), signal: controller.signal });
+      const res = await fetch(MODERATION_API_URL, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: text }], temperature: 0, max_tokens: 200 }),
+        signal: controller.signal
+      });
       clearTimeout(timeout);
       if (!res.ok) { console.error("[MODERATION] HTTP", res.status, "model:", model); continue; }
       const data = await res.json();
@@ -548,9 +577,7 @@ function cleanAitherReply(raw) {
   }
 }
 
-// ===== FIX PRINCIPAL : askAither séparé =====
-// AVANT : on collait history + memoryContext dans le dernier message -> 3042 chars -> Vercel croyait que "salut" était trop long
-// APRES : userMessage = SEULEMENT le message actuel, history et memory à part
+// ===== FIX AUTH + LOG BODY 401 + BYPASS VERCEL =====
 async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
@@ -568,12 +595,33 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
       body.mediaBase64 = mediaBuffer.toString("base64");
       body.mediaType = mediaType;
       body.mediaMime = mediaType === "audio" ? "audio/ogg;codecs=opus" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
-      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length, "| userMessage len:", text.length, "| history:", historyOnly.length, "| memory len:", (memoryContext||"").length, "| 1er message:", isFirstMessage);
+      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length, "| userMessage len:", text.length, "| history:", historyOnly.length, "| memory len:", (memoryContext || "").length, "| 1er message:", isFirstMessage);
     } else if (mediaType) {
       console.log("[RAILWAY] ⚠️ mediaBuffer NULL pour", mediaType, "- téléchargement Baileys échoué, on envoie sans média");
     }
-    const response = await fetch(AITHER_URL, { method: "POST", headers: { "Content-Type": "application/json", "x-bot-secret": BOT_SECRET }, body: JSON.stringify(body), signal: controller.signal });
-    if (!response.ok) throw new Error("AITHER " + response.status);
+
+    const headers = {
+      "Content-Type": "application/json",
+      "x-bot-secret": BOT_SECRET
+    };
+    if (VERCEL_BYPASS_SECRET) {
+      headers["x-vercel-protection-bypass"] = VERCEL_BYPASS_SECRET;
+      headers["x-vercel-set-bypass-cookie"] = "true";
+    }
+
+    const response = await fetch(AITHER_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      console.error(`[RAILWAY] Vercel HTTP ${response.status} | body: ${errText.slice(0, 300)}`);
+      throw new Error(`AITHER_${response.status}__${errText.slice(0, 200)}`);
+    }
+
     const data = await response.json();
     let reply = data?.reply?.trim();
     if (!reply) throw new Error("Réponse vide");
@@ -583,6 +631,7 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
     return { reply, transcription: data?.transcription || null, photoMemory: data?.photoMemory || null, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally { clearTimeout(timeout); }
 }
+
 async function processPending(sock) {
   if (IS_PROCESSING_PENDING || PENDING.length === 0) return;
   IS_PROCESSING_PENDING = true;
