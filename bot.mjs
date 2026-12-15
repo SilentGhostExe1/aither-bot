@@ -42,7 +42,7 @@ function sendMessageSafe(sock, jid, content) {
   return p;
 }
 
-// ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) - V2 KORRIGE =====
+// ===== SIMILASYON AP EKRI - 3 TI PWEN YO (...) =====
 const typingIntervals = new Map();
 function startTyping(sock, jid, replyJid) {
   const targetJid = jid;
@@ -120,11 +120,9 @@ if (!AITHER_URL || !BOT_SECRET || !PHONE) {
   console.error("AITHER_URL, BOT_SECRET ou PHONE manquant");
   process.exit(1);
 }
-
 if (!MODERATION_API_KEY) {
   console.warn("⚠️ MODERATION_API_KEY / GROQ_API_KEY absent — la modération IA ne fonctionnera pas (fallback local uniquement)");
 }
-
 console.log("PHONE utilisé:", PHONE);
 console.log("AUTH_DIR:", FINAL_AUTH_DIR);
 console.log("STATS_FILE:", FINAL_STATS_FILE);
@@ -140,16 +138,13 @@ const histories = new Map();
 const userTimeouts = new Map();
 const userBuffers = new Map();
 
-// ===== DETEKSYON LANG - FIKSE SOU PREMYE MESAJ LA =====
 function detectLangFromText(text) {
   if (!text) return null;
   const t = String(text).toLowerCase();
-  // Chanjman lang eksplisit - sa a gen priyorite
   if (t.includes("parle en français") || t.includes("parle francais") || t.includes("en français") || t.includes("speak french")) return "fr";
   if (t.includes("speak english") || t.includes("in english") || t.includes("parle en anglais")) return "en";
   if (t.includes("habla español") || t.includes("en español") || t.includes("parle en espagnol")) return "es";
   if (t.includes("pale kreyol") || t.includes("pale kreyòl") || t.includes("en créole") || t.includes("en creole")) return "ht";
-  // Deteksyon otomatik - sèlman sou tèks pwòp itilizatè a, PA sou memwa
   const creoleStrong = ["mwen", "sak pase", "kijan ou ye", "mesi anpil", "poukisa", "kijan", "m ap", "mwen vle", "ban mwen"];
   if (creoleStrong.some(w => t.includes(w))) return "ht";
   const french = ["bonjour", "salut", "je veux", "je voudrais", "fais moi", "fais-moi", "peux-tu", "tu peux", "merci", "génère", "crée", "comment", "pourquoi", "c'est quoi", "fais-moi un", "un logo", "une photo"];
@@ -162,7 +157,6 @@ function detectLangFromText(text) {
 }
 const LANG_NAMES = { fr: "French", en: "English", ht: "Haitian Creole", es: "Spanish" };
 
-// ===== MEMWA PÈMANAN - BOT LA SONJE NON + FOTO + LANG + TOUT BAGAY =====
 const MEMORY_FILE = USE_DATA_DIR === "." ? "memory.json" : path.join(DATA_DIR, "memory.json");
 let USER_MEMORY = {};
 try {
@@ -178,14 +172,12 @@ function saveMemory() {
     fs.writeFileSync(MEMORY_FILE, JSON.stringify(USER_MEMORY));
   } catch (e) { console.log("Save memory fail:", e.message); }
 }
-
 function getUserMemory(jid) {
   if (!USER_MEMORY[jid]) USER_MEMORY[jid] = { name: null, facts: [], photoHistory: [], lang: null, firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), msgCount: 0 };
   if (!USER_MEMORY[jid].photoHistory) USER_MEMORY[jid].photoHistory = [];
   if (!USER_MEMORY[jid].facts) USER_MEMORY[jid].facts = [];
   return USER_MEMORY[jid];
 }
-
 function extractName(text) {
   if (!text) return null;
   const t = text.trim();
@@ -207,7 +199,6 @@ function extractName(text) {
   }
   return null;
 }
-
 function extractFacts(text) {
   if (!text) return [];
   const facts = [];
@@ -224,12 +215,10 @@ function extractFacts(text) {
   }
   return facts;
 }
-
 function updateUserMemory(jid, text) {
   const mem = getUserMemory(jid);
   mem.lastSeen = new Date().toISOString();
   mem.msgCount = (mem.msgCount || 0) + 1;
-  // ===== LANG LOCK : Fikse lang lan sou premye mesaj la, chanje sèlman si itilizatè a mande l =====
   const detected = detectLangFromText(text);
   const isExplicitChange = text && /parle en français|parle francais|speak english|speak french|habla español|pale kreyol|pale kreyòl/i.test(text);
   if (detected) {
@@ -254,16 +243,10 @@ function updateUserMemory(jid, text) {
   saveMemory();
   return mem;
 }
-
-// ===== MEMWA FOTO - SONJE SA KI TE SOU FOTO A + SA KI TE EKRI SOU LI =====
 function savePhotoMemory(jid, photoMemory, caption) {
   if (!photoMemory && !caption) return;
   const mem = getUserMemory(jid);
-  const entry = {
-    at: new Date().toISOString(),
-    caption: caption || "",
-    description: (photoMemory || "").slice(0, 1200)
-  };
+  const entry = { at: new Date().toISOString(), caption: caption || "", description: (photoMemory || "").slice(0, 1200) };
   if (!mem.photoHistory) mem.photoHistory = [];
   mem.photoHistory.push(entry);
   if (mem.photoHistory.length > 3) mem.photoHistory = mem.photoHistory.slice(-3);
@@ -271,7 +254,6 @@ function savePhotoMemory(jid, photoMemory, caption) {
   saveMemory();
   console.log(`🖼️ Foto sonje pou ${jid}:`, (photoMemory || "").slice(0, 100));
 }
-
 function getPhotoMemoryContext(jid) {
   const mem = USER_MEMORY[jid];
   if (!mem || !mem.photoHistory || mem.photoHistory.length === 0) return "";
@@ -282,13 +264,10 @@ function getPhotoMemoryContext(jid) {
   ctx += `\n[IF USER ASKS "what was on the photo" / "what did the photo say", ANSWER WITH THIS INFO, DO NOT SAY YOU DON'T REMEMBER. Do not say "send it again" unless he asks for a NEW photo.]`;
   return ctx;
 }
-
-// ===== MEMWA AN ANGLE - POU LI PA TWONPE DETEKSYON LANG LAN =====
 function getMemoryContext(jid) {
   const mem = USER_MEMORY[jid];
   if (!mem) return "";
   let ctx = "";
-  // LANG LOCK an Angle, li di Vercel ki lang pou l reponn
   if (mem.lang) ctx += `\n[LANGUAGE LOCK - USER LANGUAGE IS ${LANG_NAMES[mem.lang] || mem.lang} (${mem.lang}). Reply ONLY in ${LANG_NAMES[mem.lang] || mem.lang}. Do NOT switch language unless user explicitly asks "parle en français" / "speak english" / "pale kreyol" / "habla español". The FIRST message language is the locked language.]`;
   if (mem.name) ctx += `\n[MEMORY - USER NAME IS ${mem.name}. Call him by his name sometimes, not in every sentence. Never forget his name. If he asks "what is my name", answer ${mem.name}.]`;
   if (mem.facts && mem.facts.length > 0) ctx += `\n[MEMORY - You know about him: ${mem.facts.join(", ")}.]`;
@@ -296,13 +275,11 @@ function getMemoryContext(jid) {
   ctx += getPhotoMemoryContext(jid);
   return ctx;
 }
-
 function shouldForget(text) {
   if (!text) return false;
   const t = text.toLowerCase();
   return t.includes("oublie-moi") || t.includes("oublie moi") || t.includes("bliye m") || t.includes("forget me") || t.includes("efface ma mémoire") || t.includes("efface ma memoire") || t.includes("olvidame");
 }
-
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUSPECT_LOG = 100;
@@ -331,178 +308,82 @@ function detectImageCommand(caption) {
   if (/(portrait|visage|face|selfie|peau)/i.test(c)) return "portrait";
   return null;
 }
-
 function detectEditIntent(caption) {
   if (!caption) return false;
   const c = caption.toLowerCase();
-  const editKeywords = [
-    "ajoute", "ajouter", "mets", "mettre", "enlève", "enlever", "supprime", "supprimer",
-    "change", "changer", "modifie", "modifier", "transforme", "transformer",
-    "remplace", "remplacer", "colore", "colorie", "mets une", "mets un",
-    "ajoute une", "ajoute un", "à côté", "a coté", "derrière", "devant",
-    "add", "remove", "change", "put", "place", "make it", "turn it into", "fèl", "tankou", "mennaj", "travay"
-  ];
+  const editKeywords = ["ajoute","ajouter","mets","mettre","enlève","enlever","supprime","supprimer","change","changer","modifie","modifier","transforme","transformer","remplace","remplacer","colore","colorie","mets une","mets un","ajoute une","ajoute un","à côté","a coté","derrière","devant","add","remove","change","put","place","make it","turn it into","fèl","tankou","mennaj","travay"];
   return editKeywords.some(kw => c.includes(kw));
 }
-
 async function detectImageIntentAI(text) {
   if (!text || !text.trim()) return null;
   if (!MODERATION_API_KEY) return null;
-  const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp.
-L'utilisateur a envoyé une image accompagnée de ce texte : "${text.replace(/"/g, '\\"')}"
-L'utilisateur demande-t-il de MODIFIER, RETOUCHER ou AMÉLIORER cette image ?
-Si OUI, choisis le style le plus approprié parmi :
-- "hd" (pour : plus nette, meilleure qualité, flou, agrandir, upscale, clearer)
-- "cinema" (pour : style film, cinéma, colorimétrie chaude, cinematic)
-- "vibrant" (pour : couleurs vives, éclatant, pop, colorful)
-- "bw" (pour : noir et blanc, monochrome, black and white)
-- "portrait" (pour : visage, selfie, adoucir la peau, stylé, beau, beautiful, style, hot, sexy, attirant)
-- "none" (si l'utilisateur demande juste ce qu'il y a sur la photo, ou parle d'autre chose)
-Réponds UNIQUEMENT en JSON valide, sans markdown :
-{"isEdit": true|false, "style": "hd|cinema|vibrant|bw|portrait|none"}`;
+  const systemPrompt = `Tu es un routeur d'intention pour un bot WhatsApp. L'utilisateur a envoyé une image accompagnée de ce texte : "${text.replace(/"/g, '\\"')}" L'utilisateur demande-t-il de MODIFIER, RETOUCHER ou AMÉLIORER cette image ? Si OUI, choisis le style le plus approprié parmi : "hd", "cinema", "vibrant", "bw", "portrait", "none" (si l'utilisateur demande juste ce qu'il y a sur la photo, ou parle d'autre chose) Réponds UNIQUEMENT en JSON valide, sans markdown : {"isEdit": true|false, "style": "hd|cinema|vibrant|bw|portrait|none"}`;
   try {
-    const res = await fetch(MODERATION_API_URL, {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "llama-3.1-8b-instant", messages: [{ role: "user", content: systemPrompt }], temperature: 0, max_tokens: 50 })
-    });
+    const res = await fetch(MODERATION_API_URL, { method: "POST", headers: { "Authorization": `Bearer ${MODERATION_API_KEY}`, "Content-Type": "application/json" }, body: JSON.stringify({ model: "llama-3.1-8b-instant", messages: [{ role: "user", content: systemPrompt }], temperature: 0, max_tokens: 50 }) });
     if (!res.ok) return null;
     const data = await res.json();
     const content = data?.choices?.[0]?.message?.content;
     if (!content) return null;
     const parsed = JSON.parse(content);
-    if (parsed.isEdit && parsed.style !== "none") {
-      console.log("[IMAGE INTENT] Détecté par IA:", parsed.style);
-      return parsed.style;
-    }
+    if (parsed.isEdit && parsed.style !== "none") { console.log("[IMAGE INTENT] Détecté par IA:", parsed.style); return parsed.style; }
     return null;
-  } catch (e) {
-    console.error("[IMAGE INTENT] Erreur:", e.message);
-    return null;
-  }
+  } catch (e) { console.error("[IMAGE INTENT] Erreur:", e.message); return null; }
 }
-
 async function processImage(buffer, command) {
   let pipeline = sharp(buffer, { failOn: "none" }).rotate();
   const meta = await sharp(buffer).metadata();
-  if (meta.width > 2048 || meta.height > 2048) {
-    pipeline = pipeline.resize(2048, 2048, { fit: "inside", withoutEnlargement: true });
-  }
+  if (meta.width > 2048 || meta.height > 2048) pipeline = pipeline.resize(2048, 2048, { fit: "inside", withoutEnlargement: true });
   switch (command) {
-    case "hd":
-      pipeline = pipeline.sharpen({ sigma: 1.4, m1: 1.2, m2: 0.6 }).normalize().modulate({ saturation: 1.15, brightness: 1.02 }).linear(1.05, -5);
-      break;
-    case "cinema":
-      const vignetteSvg = Buffer.from(`<svg width="100%" height="100%" viewBox="0 0 1000 1000" preserveAspectRatio="none"><defs><radialGradient id="v" cx="50%" cy="50%" r="70%"><stop offset="60%" stop-color="#000" stop-opacity="0"/><stop offset="100%" stop-color="#000" stop-opacity="0.25"/></radialGradient></defs><rect width="100%" height="100%" fill="url(#v)"/></svg>`);
-      pipeline = pipeline.modulate({ saturation: 1.1, brightness: 1.05 }).linear(1.15, -10).composite([{ input: vignetteSvg, blend: 'multiply' }]).sharpen({ sigma: 0.8 });
-      break;
-    case "vibrant":
-      pipeline = pipeline.modulate({ saturation: 1.45, brightness: 1.05 }).sharpen({ sigma: 1.0 });
-      break;
-    case "bw":
-      pipeline = pipeline.grayscale().linear(1.25, -25).sharpen({ sigma: 1.2 });
-      break;
-    case "portrait":
-      pipeline = pipeline.modulate({ brightness: 1.03, saturation: 1.1 }).sharpen({ sigma: 0.7, m1: 0.8, m2: 0.3 });
-      break;
-    default:
-      pipeline = pipeline.sharpen({ sigma: 1.0 });
+    case "hd": pipeline = pipeline.sharpen({ sigma: 1.4, m1: 1.2, m2: 0.6 }).normalize().modulate({ saturation: 1.15, brightness: 1.02 }).linear(1.05, -5); break;
+    case "cinema": const vignetteSvg = Buffer.from(`<svg width="100%" height="100%" viewBox="0 0 1000 1000" preserveAspectRatio="none"><defs><radialGradient id="v" cx="50%" cy="50%" r="70%"><stop offset="60%" stop-color="#000" stop-opacity="0"/><stop offset="100%" stop-color="#000" stop-opacity="0.25"/></radialGradient></defs><rect width="100%" height="100%" fill="url(#v)"/></svg>`); pipeline = pipeline.modulate({ saturation: 1.1, brightness: 1.05 }).linear(1.15, -10).composite([{ input: vignetteSvg, blend: 'multiply' }]).sharpen({ sigma: 0.8 }); break;
+    case "vibrant": pipeline = pipeline.modulate({ saturation: 1.45, brightness: 1.05 }).sharpen({ sigma: 1.0 }); break;
+    case "bw": pipeline = pipeline.grayscale().linear(1.25, -25).sharpen({ sigma: 1.2 }); break;
+    case "portrait": pipeline = pipeline.modulate({ brightness: 1.03, saturation: 1.1 }).sharpen({ sigma: 0.7, m1: 0.8, m2: 0.3 }); break;
+    default: pipeline = pipeline.sharpen({ sigma: 1.0 });
   }
   return pipeline.jpeg({ quality: 92 }).toBuffer();
 }
 
 let PENDING = [];
 function loadPending() {
-  try {
-    if (fs.existsSync(FINAL_PENDING_FILE)) {
-      const loaded = JSON.parse(fs.readFileSync(FINAL_PENDING_FILE, "utf8"));
-      if (Array.isArray(loaded)) PENDING = loaded;
-    }
-  } catch (e) { console.error("Erreur load pending:", e.message); }
+  try { if (fs.existsSync(FINAL_PENDING_FILE)) { const loaded = JSON.parse(fs.readFileSync(FINAL_PENDING_FILE, "utf8")); if (Array.isArray(loaded)) PENDING = loaded; } } catch (e) { console.error("Erreur load pending:", e.message); }
   console.log("📩 Pending restaurés:", PENDING.length);
 }
 function trimPending() {
-  if (PENDING.length > PENDING_MAX_KEPT) {
-    PENDING.sort((a, b) => new Date(a.at) - new Date(b.at));
-    const dropped = PENDING.length - PENDING_MAX_KEPT;
-    PENDING = PENDING.slice(-PENDING_MAX_KEPT);
-    console.log("🧹 Pending: " + dropped + " anciens supprimés, " + PENDING_MAX_KEPT + " plus récents gardés");
-  }
+  if (PENDING.length > PENDING_MAX_KEPT) { PENDING.sort((a, b) => new Date(a.at) - new Date(b.at)); const dropped = PENDING.length - PENDING_MAX_KEPT; PENDING = PENDING.slice(-PENDING_MAX_KEPT); console.log("🧹 Pending: " + dropped + " anciens supprimés, " + PENDING_MAX_KEPT + " plus récents gardés"); }
 }
 let PENDING_SENT_TIMES = [];
 function loadPendingSent() {
-  try {
-    if (fs.existsSync(FINAL_PENDING_SENT_FILE)) {
-      const l = JSON.parse(fs.readFileSync(FINAL_PENDING_SENT_FILE, "utf8"));
-      if (Array.isArray(l)) PENDING_SENT_TIMES = l.filter(t => Number.isFinite(t));
-    }
-  } catch {}
+  try { if (fs.existsSync(FINAL_PENDING_SENT_FILE)) { const l = JSON.parse(fs.readFileSync(FINAL_PENDING_SENT_FILE, "utf8")); if (Array.isArray(l)) PENDING_SENT_TIMES = l.filter(t => Number.isFinite(t)); } } catch {}
 }
-function savePendingSent() {
-  try { fs.writeFileSync(FINAL_PENDING_SENT_FILE, JSON.stringify(PENDING_SENT_TIMES)); } catch {}
-}
-function pendingSentLastHour() {
-  const cutoff = Date.now() - HOUR_MS;
-  PENDING_SENT_TIMES = PENDING_SENT_TIMES.filter(t => t > cutoff);
-  return PENDING_SENT_TIMES;
-}
+function savePendingSent() { try { fs.writeFileSync(FINAL_PENDING_SENT_FILE, JSON.stringify(PENDING_SENT_TIMES)); } catch {} }
+function pendingSentLastHour() { const cutoff = Date.now() - HOUR_MS; PENDING_SENT_TIMES = PENDING_SENT_TIMES.filter(t => t > cutoff); return PENDING_SENT_TIMES; }
 function savePending() {
-  try {
-    fs.mkdirSync(path.dirname(FINAL_PENDING_FILE), { recursive: true });
-    fs.writeFileSync(FINAL_PENDING_FILE, JSON.stringify(PENDING));
-  } catch (e) { console.error("Erreur save pending:", e.message); }
+  try { fs.mkdirSync(path.dirname(FINAL_PENDING_FILE), { recursive: true }); fs.writeFileSync(FINAL_PENDING_FILE, JSON.stringify(PENDING)); } catch (e) { console.error("Erreur save pending:", e.message); }
 }
 function addPending(jid, text, mediaType = null) {
   PENDING = PENDING.filter(p => p.jid !== jid);
   PENDING.push({ jid, text, mediaType, at: new Date().toISOString() });
-  trimPending();
-  savePending();
+  trimPending(); savePending();
   console.log("📩 Message mis en attente pour", jid, ":", text.slice(0, 60));
 }
-loadPending();
-loadPendingSent();
-const CLEAR_PENDING_ON_START = process.env.CLEAR_PENDING_ON_START !== undefined
-  ? process.env.CLEAR_PENDING_ON_START === "true"
-  : ANTI_BAN_MODE;
-if (CLEAR_PENDING_ON_START) {
-  PENDING = [];
-  savePending();
-  console.log("🧹 CLEAR_PENDING_ON_START actif : PENDING effacé, aucun message envoyé");
-} else if (PENDING.length > PENDING_MAX_KEPT) {
-  trimPending();
-  savePending();
-}
+loadPending(); loadPendingSent();
+const CLEAR_PENDING_ON_START = process.env.CLEAR_PENDING_ON_START !== undefined ? process.env.CLEAR_PENDING_ON_START === "true" : ANTI_BAN_MODE;
+if (CLEAR_PENDING_ON_START) { PENDING = []; savePending(); console.log("🧹 CLEAR_PENDING_ON_START actif : PENDING effacé, aucun message envoyé"); } else if (PENDING.length > PENDING_MAX_KEPT) { trimPending(); savePending(); }
 
-let STATS = {
-  whatsappToday: 0, appToday: 0, totalMessages: 0, suspects: 0,
-  lastSuspect: null, lastSuspectText: null, lastSuspectCategory: null,
-  lastSuspectSeverity: null, lastSuspectReason: null, lastSuspectSource: null,
-  suspectLog: [], days: {}, lastUpdate: null, lastMessageAt: null,
-  users: { app: {}, whatsapp: {} }
-};
-function saveStats() {
-  try {
-    fs.mkdirSync(path.dirname(FINAL_STATS_FILE), { recursive: true });
-    fs.writeFileSync(FINAL_STATS_FILE, JSON.stringify(STATS));
-  } catch (e) { console.error("Erreur save stats:", e.message); }
-}
+let STATS = { whatsappToday: 0, appToday: 0, totalMessages: 0, suspects: 0, lastSuspect: null, lastSuspectText: null, lastSuspectCategory: null, lastSuspectSeverity: null, lastSuspectReason: null, lastSuspectSource: null, suspectLog: [], days: {}, lastUpdate: null, lastMessageAt: null, users: { app: {}, whatsapp: {} } };
+function saveStats() { try { fs.mkdirSync(path.dirname(FINAL_STATS_FILE), { recursive: true }); fs.writeFileSync(FINAL_STATS_FILE, JSON.stringify(STATS)); } catch (e) { console.error("Erreur save stats:", e.message); } }
 function loadStats() {
   try {
     if (fs.existsSync(FINAL_STATS_FILE)) {
       const loaded = JSON.parse(fs.readFileSync(FINAL_STATS_FILE, "utf8"));
       STATS = { ...STATS, ...loaded };
       if (!STATS.users || typeof STATS.users !== "object") STATS.users = { app: {}, whatsapp: {} };
-      else {
-        if (!STATS.users.app) STATS.users.app = {};
-        if (!STATS.users.whatsapp) STATS.users.whatsapp = {};
-      }
+      else { if (!STATS.users.app) STATS.users.app = {}; if (!STATS.users.whatsapp) STATS.users.whatsapp = {}; }
       if (!Array.isArray(STATS.suspectLog)) STATS.suspectLog = [];
       console.log("📊 Stats restaurées | total:", STATS.totalMessages);
       const today = getTodayKey();
-      if (STATS.days[today]) {
-        STATS.whatsappToday = STATS.days[today].wa || 0;
-        STATS.appToday = STATS.days[today].app || 0;
-      } else { STATS.whatsappToday = 0; STATS.appToday = 0; }
+      if (STATS.days[today]) { STATS.whatsappToday = STATS.days[today].wa || 0; STATS.appToday = STATS.days[today].app || 0; } else { STATS.whatsappToday = 0; STATS.appToday = 0; }
     }
   } catch (e) { console.error("Erreur load stats:", e.message); }
 }
@@ -666,13 +547,10 @@ function cleanAitherReply(raw) {
     return t;
   }
 }
-
 async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
-  // ISTWA PWÒP : istwa a kenbe sèlman tèks pwòp itilizatè a, PA memwa a, pou deteksyon lang pa twonpe
   const pureRecent = [...prevHistory, { role: "user", content: text }].slice(-10);
-  // VOYE BAY VERCEL : sèlman dènye mesaj la gen memwa a, premye mesaj yo rete pwòp
   const recent = pureRecent.map((m, idx) => {
     if (idx === pureRecent.length - 1 && memoryContext) return { role: m.role, content: m.content + memoryContext };
     return m;
@@ -700,13 +578,11 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
     return { reply, transcription: data?.transcription || null, photoMemory: data?.photoMemory || null, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally { clearTimeout(timeout); }
 }
-
 async function processPending(sock) {
   if (IS_PROCESSING_PENDING || PENDING.length === 0) return;
   IS_PROCESSING_PENDING = true;
   try {
-    trimPending();
-    savePending();
+    trimPending(); savePending();
     console.log("🔄 Retour de panne :", PENDING.length, "messages en attente (1 seul à la fois, 8 s entre chaque)");
     let first = true;
     while (PENDING.length > 0) {
@@ -737,15 +613,10 @@ async function processPending(sock) {
           } catch {}
         }
         console.log("✅ Message de retour envoyé à", item.jid);
-      } catch (e) {
-        console.error("❌ Échec retour pour", item.jid, e.message, "- abandonné (pas de retry en boucle)");
-      }
+      } catch (e) { console.error("❌ Échec retour pour", item.jid, e.message, "- abandonné (pas de retry en boucle)"); }
     }
-  } finally {
-    IS_PROCESSING_PENDING = false;
-  }
+  } finally { IS_PROCESSING_PENDING = false; }
 }
-
 const OUTAGE_ANNOUNCEMENT = "Bonjour 👋 Nous avons rencontré un problème avec WhatsApp ces derniers temps. L'équipe AITHER Intelligence l'a corrigé : tout fonctionne de nouveau normalement. Merci de votre patience !";
 let IS_ANNOUNCING = false;
 async function announceOutageFixed(sock) {
@@ -758,19 +629,12 @@ async function announceOutageFixed(sock) {
   console.log("📣 Annonce envoyée à", numbers.length, "utilisateurs WhatsApp");
   let ok = 0, fail = 0;
   for (const n of numbers) {
-    try {
-      await sendMessageSafe(sock, n + "@s.whatsapp.net", { text: OUTAGE_ANNOUNCEMENT });
-      ok++;
-    } catch (e) {
-      fail++;
-      console.error("❌ Annonce échec pour", n, e.message);
-    }
+    try { await sendMessageSafe(sock, n + "@s.whatsapp.net", { text: OUTAGE_ANNOUNCEMENT }); ok++; } catch (e) { fail++; console.error("❌ Annonce échec pour", n, e.message); }
     await new Promise(r => setTimeout(r, 3000));
   }
   console.log("📣 Annonce terminée | ok:", ok, "| échecs:", fail);
   IS_ANNOUNCING = false;
 }
-
 async function downloadMedia(msgContent, type) {
   try {
     console.log("[DOWNLOAD] Début:", type);
@@ -781,7 +645,6 @@ async function downloadMedia(msgContent, type) {
     return buffer.length > 0 ? buffer : null;
   } catch (e) { console.error("❌ Download media erreur:", type, e.message); return null; }
 }
-
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(FINAL_AUTH_DIR);
   let version;
@@ -826,7 +689,6 @@ async function start() {
     }
   });
 }
-
 function unwrapMessage(msg) {
   let m = msg?.message;
   if (!m) return null;
@@ -838,7 +700,6 @@ function unwrapMessage(msg) {
   if (m.ephemeralMessage) m = m.ephemeralMessage.message;
   return m;
 }
-
 async function processSingleMessage(sock, msg) {
   let stopTyping = () => {};
   try {
@@ -855,9 +716,7 @@ async function processSingleMessage(sock, msg) {
     let originalCaption = "";
     const prevHistory = histories.get(jid) || [];
     const isFirstMessage = prevHistory.length === 0;
-
     stopTyping = startTyping(sock, jid, replyJid);
-
     if (m.audioMessage) {
       const audioMsg = m.audioMessage;
       console.log("🎤 Vocal détecté, ptt:", audioMsg.ptt, "mimetype:", audioMsg.mimetype, "seconds:", audioMsg.seconds);
@@ -865,11 +724,7 @@ async function processSingleMessage(sock, msg) {
       mediaType = "audio";
       text = "Transcris ce vocal et réponds à ce que la personne dit";
       console.log("🎤 Vocal téléchargé, taille:", mediaBuffer?.length);
-      if (!mediaBuffer) {
-        await stopTyping();
-        await sendMessageSafe(sock, replyJid, { text: "❌ Je n'ai pas pu télécharger ton vocal. Renvoie-le stp." });
-        return;
-      }
+      if (!mediaBuffer) { await stopTyping(); await sendMessageSafe(sock, replyJid, { text: "❌ Je n'ai pas pu télécharger ton vocal. Renvoie-le stp." }); return; }
     }
     else if (m.imageMessage) {
       mediaBuffer = await downloadMedia(m.imageMessage, "image");
@@ -933,7 +788,6 @@ async function processSingleMessage(sock, msg) {
       text = "Décris ce sticker en court et réponds de façon amusante";
       console.log("🏷️ Sticker reçu");
     }
-
     if (!m.imageMessage && !m.documentMessage && !m.videoMessage && !m.audioMessage && text) {
       const t = text.toLowerCase().trim();
       if (/^(photo|retouche|retoucher|menu photo|menu retouche|aide photo)$/i.test(t)) {
@@ -942,9 +796,7 @@ async function processSingleMessage(sock, msg) {
         return;
       }
     }
-
     if (!text) { await stopTyping(); return; }
-
     if (shouldForget(text) && !mediaType) {
       delete USER_MEMORY[jid];
       saveMemory();
@@ -953,18 +805,17 @@ async function processSingleMessage(sock, msg) {
       await sendMessageSafe(sock, replyJid, { text: "Ok, mwen bliye tout sou ou 😅\n\nMemwa ou efase. Si ou vle, di m ankò ki jan ou rele." });
       return;
     }
-
     const isAudioPlaceholder = mediaType === "audio";
     const mem = isAudioPlaceholder ? getUserMemory(jid) : updateUserMemory(jid, text);
     const memoryContext = getMemoryContext(jid);
     const userLang = mem.lang || detectLangFromText(text) || "fr";
-
     const welcomeMsg = (isFirstMessage && !mediaType && !mem.name) ? getWelcomeMessage(text, userLang) : null;
 
-    const MAX_WA_TEXT = 4000;
+    // ===== FIX 2 : MESSAGE TROP LONG - 12000 au lieu de 4000 =====
+    const MAX_WA_TEXT = 12000;
     if (text.length > MAX_WA_TEXT) {
       console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
-      text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus. Réponds à ce début et préviens brièvement l'utilisateur que la fin de son message n'a pas pu être lue.]";
+      text = text.slice(0, MAX_WA_TEXT) + "\n\n[Message tronqué : seuls les " + MAX_WA_TEXT + " premiers caractères ont été reçus.]";
     }
     console.log("[WA] Message reçu de", jid, "| alt:", msg.key.remoteJidAlt || msg.key.participantAlt || "-", "| len:", text.length, "| media:", mediaType, "| memwa:", mem.name || "pa gen non", "| lang:", userLang);
     const [modResult, chatResult] = await Promise.allSettled([
@@ -981,14 +832,11 @@ async function processSingleMessage(sock, msg) {
       addStat('whatsapp', mod.suspect || false, text.trim(), mod);
       return;
     }
-    // ===== MEMWA VOCAL - KENBE NON AN NAN TRANSKRIPSYON AN =====
     const vocalTranscription = chatResult.value.transcription || null;
     if (mediaType === "audio" && vocalTranscription) {
       console.log("[MEMWA VOCAL] Transkripsyon:", vocalTranscription.slice(0, 120));
       if (shouldForget(vocalTranscription)) {
-        delete USER_MEMORY[jid];
-        saveMemory();
-        histories.delete(jid);
+        delete USER_MEMORY[jid]; saveMemory(); histories.delete(jid);
         await stopTyping();
         await sendMessageSafe(sock, replyJid, { text: "Ok, mwen bliye tout sou ou 😅\n\nMemwa ou efase." });
         return;
@@ -996,7 +844,6 @@ async function processSingleMessage(sock, msg) {
       const memVocal = updateUserMemory(jid, vocalTranscription);
       if (memVocal.name) console.log(`🧠 Non kenbe nan vocal: ${memVocal.name}`);
     }
-    // ===== MEMWA FOTO - KENBE SA KI TE SOU FOTO A =====
     const photoMemory = chatResult.value.photoMemory || null;
     if ((mediaType === "image" || mediaType === "document") && (photoMemory || chatResult.value.reply)) {
       const realCaption = originalCaption && !originalCaption.includes("Décris en détail") ? originalCaption : "";
@@ -1010,11 +857,13 @@ async function processSingleMessage(sock, msg) {
     const aitherSuspect = chatResult.value.suspect;
     const finalSuspect = mod.suspect || aitherSuspect;
     addStat('whatsapp', finalSuspect, vocalTranscription || text.trim(), mod);
-    // ===== ANTI-FOTO-FANTOM : Pa di "voilà foto" si pa gen foto =====
-    if ((!imageUrl) && /voilà.*(photo|image|logo|poster|affiche)|voici.*(photo|image|logo|poster)|men.*(foto|imaj|logo)|here.*(photo|image|logo)/i.test(reply)) {
-      console.log("[ANTI-FANTOM] Repons di 'voilà foto' men pa gen foto, nou korije l");
-      reply = userLang === "ht" ? `Mwen te eseye fè foto a, men li pa t pase 😔\n\nVoye demann ou an ankò, m ap eseye ankò pou ou.` : userLang === "en" ? `I tried to make the photo, but it didn't go through 😔\n\nSend your request again, I'll try again.` : `J'ai essayé de faire la photo, mais ça n'a pas marché 😔\n\nRenvoie ta demande, je réessaie.`;
-    }
+
+    // ===== FIX 1 : ANTI-FOTO-FANTOM SUPPRIMÉ =====
+    // Avant, ce bloc remplaçait TOUTE la réponse par "J'ai essayé de faire la photo"
+    // dès que la réponse contenait "voilà" + "photo", même si c'était juste une info sur lui.
+    // Maintenant on laisse Vercel gérer ça. On ne touche plus à reply ici.
+    // Si vraiment il n'y a pas d'image mais que Vercel dit "voici ton image", Vercel le corrige déjà.
+
     try {
       const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
       await stopTyping();
@@ -1037,5 +886,4 @@ async function processSingleMessage(sock, msg) {
     }
   } catch (e) { console.error("Erreur processSingleMessage :", e.message, e.stack); await stopTyping(); }
 }
-
 start();
