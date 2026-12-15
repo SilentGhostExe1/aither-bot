@@ -547,23 +547,28 @@ function cleanAitherReply(raw) {
     return t;
   }
 }
+
+// ===== FIX PRINCIPAL : askAither séparé =====
+// AVANT : on collait history + memoryContext dans le dernier message -> 3042 chars -> Vercel croyait que "salut" était trop long
+// APRES : userMessage = SEULEMENT le message actuel, history et memory à part
 async function askAither(jid, text, mediaBuffer = null, mediaType = null, memoryContext = "") {
   const prevHistory = histories.get(jid) || [];
   const isFirstMessage = prevHistory.length === 0 && !mediaType;
-  const pureRecent = [...prevHistory, { role: "user", content: text }].slice(-10);
-  const recent = pureRecent.map((m, idx) => {
-    if (idx === pureRecent.length - 1 && memoryContext) return { role: m.role, content: m.content + memoryContext };
-    return m;
-  });
+  const historyOnly = prevHistory.slice(-8);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
   try {
-    let body = { messages: recent, isFirstMessage };
+    let body = {
+      userMessage: text,
+      history: historyOnly,
+      memory: memoryContext || "",
+      isFirstMessage
+    };
     if (mediaBuffer) {
       body.mediaBase64 = mediaBuffer.toString("base64");
       body.mediaType = mediaType;
       body.mediaMime = mediaType === "audio" ? "audio/ogg;codecs=opus" : mediaType === "image" ? "image/jpeg" : mediaType === "video" ? "video/mp4" : "application/pdf";
-      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length, "| 1er message:", isFirstMessage);
+      console.log("[RAILWAY] Envoi à Vercel:", mediaType, "Buffer:", mediaBuffer.length, "base64 len:", body.mediaBase64.length, "| userMessage len:", text.length, "| history:", historyOnly.length, "| memory len:", (memoryContext||"").length, "| 1er message:", isFirstMessage);
     } else if (mediaType) {
       console.log("[RAILWAY] ⚠️ mediaBuffer NULL pour", mediaType, "- téléchargement Baileys échoué, on envoie sans média");
     }
@@ -574,7 +579,7 @@ async function askAither(jid, text, mediaBuffer = null, mediaType = null, memory
     if (!reply) throw new Error("Réponse vide");
     reply = cleanAitherReply(reply);
     if (data?.provider || data?.imageProvider) console.log("[IMAGE PROVIDER] Vercel a utilisé:", data.provider || data.imageProvider);
-    histories.set(jid, [...pureRecent, { role: "assistant", content: reply }]);
+    histories.set(jid, [...prevHistory, { role: "user", content: text }, { role: "assistant", content: reply }].slice(-20));
     return { reply, transcription: data?.transcription || null, photoMemory: data?.photoMemory || null, suspect: !!data?.suspect, imageUrl: data?.imageUrl || null, imageCaption: data?.imageCaption || "Création IA • NEXORA OMNI V1 | AITHER Intelligence" };
   } finally { clearTimeout(timeout); }
 }
@@ -811,7 +816,6 @@ async function processSingleMessage(sock, msg) {
     const userLang = mem.lang || detectLangFromText(text) || "fr";
     const welcomeMsg = (isFirstMessage && !mediaType && !mem.name) ? getWelcomeMessage(text, userLang) : null;
 
-    // ===== FIX 2 : MESSAGE TROP LONG - 12000 au lieu de 4000 =====
     const MAX_WA_TEXT = 12000;
     if (text.length > MAX_WA_TEXT) {
       console.log("[WA] Message trop long (" + text.length + "), tronqué à " + MAX_WA_TEXT);
@@ -857,13 +861,6 @@ async function processSingleMessage(sock, msg) {
     const aitherSuspect = chatResult.value.suspect;
     const finalSuspect = mod.suspect || aitherSuspect;
     addStat('whatsapp', finalSuspect, vocalTranscription || text.trim(), mod);
-
-    // ===== FIX 1 : ANTI-FOTO-FANTOM SUPPRIMÉ =====
-    // Avant, ce bloc remplaçait TOUTE la réponse par "J'ai essayé de faire la photo"
-    // dès que la réponse contenait "voilà" + "photo", même si c'était juste une info sur lui.
-    // Maintenant on laisse Vercel gérer ça. On ne touche plus à reply ici.
-    // Si vraiment il n'y a pas d'image mais que Vercel dit "voici ton image", Vercel le corrige déjà.
-
     try {
       const finalText = welcomeMsg ? welcomeMsg + "\n\n" + reply : reply;
       await stopTyping();
